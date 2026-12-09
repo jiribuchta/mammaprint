@@ -19,6 +19,8 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import multiprocessing as mp
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -152,6 +154,20 @@ def paired_delta_ci(a: np.ndarray, b: np.ndarray, labels: np.ndarray, draws: int
 
 # ---------------------------------------------------------------- pipeline
 
+def _fit_fold(args):
+    """Helper for parallel fold fitting."""
+    f, Xt, tr_labels, fold_a, fam_a, head, alpha = args
+    assess = np.where(fold_a == f)[0]
+    fit = np.where(fold_a != f)[0]
+    if not len(assess) or not len(fit):
+        return f, np.full(len(assess), np.nan)
+    fit = fit[purged_fit_mask(fam_a, fit, set(fam_a[assess]))]
+    if not len(fit):
+        return f, np.full(len(assess), np.nan)
+    preds = fit_predict(Xt[fit], tr_labels[fit], Xt[assess], head, alpha)
+    return f, preds
+
+
 def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """Per-arm slide subsets (a K arm only covers slides with >= K tiles);
     paired CIs always compare against the parent on the SAME val subset."""
@@ -183,15 +199,14 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict) -> pd.DataFrame:
             fold_a = folds[tr_tpos]
             fam_a = fam_train[tr_tpos]
             oof = np.full(len(tr_ids), np.nan)
-            for f in range(FOLDS):
-                assess = np.where(fold_a == f)[0]
-                fit = np.where(fold_a != f)[0]
-                if not len(assess) or not len(fit):
-                    continue
-                fit = fit[purged_fit_mask(fam_a, fit, set(fam_a[assess]))]
-                if not len(fit):
-                    continue
-                oof[assess] = fit_predict(Xt[fit], tr_labels[fit], Xt[assess], head, cfg["alpha"])
+            
+            # Parallelize fold fitting
+            fold_args = [(f, Xt, tr_labels, fold_a, fam_a, head, cfg["alpha"]) for f in range(FOLDS)]
+            with mp.Pool(processes=min(FOLDS, mp.cpu_count())) as pool:
+                results = pool.map(_fit_fold, fold_args)
+            for f, preds in results:
+                oof[np.where(fold_a == f)[0]] = preds
+            
             val_pred = fit_predict(Xt, tr_labels, Xv, head, cfg["alpha"])  # full-train fit
             ok = np.isfinite(oof)
             rows.append(

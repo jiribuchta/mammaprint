@@ -168,6 +168,46 @@ def _fit_fold(args):
     return f, preds
 
 
+def _fit_arm(args):
+    """Helper for parallel arm evaluation."""
+    label, (ids, X, counts), head, alpha, train_ids, val_ids, tpos, vpos, labels, idx, folds, fam_train, FOLDS = args
+    
+    pos = {s: i for i, s in enumerate(ids)}
+    tr_ids = [s for s in ids if s in set(train_ids)]
+    va_ids = [s for s in ids if s in vpos]
+    tr_i = np.array([pos[s] for s in tr_ids])
+    va_i = np.array([pos[s] for s in va_ids])
+    Xt, Xv = X[tr_i], X[va_i]
+    tr_tpos = np.array([tpos[s] for s in tr_ids])
+    tr_labels = labels[tr_tpos]
+    va_labels = labels[[vpos[s] for s in va_ids]]
+    va_idx = idx[[vpos[s] for s in va_ids]]
+    fold_a = folds[tr_tpos]
+    fam_a = fam_train[tr_tpos]
+    oof = np.full(len(tr_ids), np.nan)
+    
+    # Parallelize fold fitting within this arm
+    fold_args = [(f, Xt, tr_labels, fold_a, fam_a, head, alpha) for f in range(FOLDS)]
+    with mp.Pool(processes=min(FOLDS, mp.cpu_count())) as pool:
+        results = pool.map(_fit_fold, fold_args)
+    for f, preds in results:
+        oof[np.where(fold_a == f)[0]] = preds
+    
+    val_pred = fit_predict(Xt, tr_labels, Xv, head, alpha)
+    ok = np.isfinite(oof)
+    
+    return {
+        "head": head,
+        "arm": label,
+        "n_train": len(tr_ids),
+        "n_val": len(va_ids),
+        "oof_auc": auc(oof, tr_labels),
+        "oof_mae": float(np.abs(oof[ok] - tr_labels[ok]).mean()) if ok.any() else np.nan,
+        "val_auc": auc(val_pred, va_labels),
+        "val_mae": float(np.abs(val_pred - va_idx).mean()),
+    }, (va_ids, val_pred)
+
+
 def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     """Per-arm slide subsets (a K arm only covers slides with >= K tiles);
     paired CIs always compare against the parent on the SAME val subset."""
@@ -184,44 +224,22 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     rows = []
     for head in cfg.get("heads", ["ridge"]):
         val_preds: dict[str, tuple[list, np.ndarray]] = {}
+        
+        # Prepare all arm arguments
+        arm_args = []
         for label, (ids, X, counts) in arms.items():
-            pos = {s: i for i, s in enumerate(ids)}
-            tr_ids = [s for s in ids if s in set(train.slide_id)]
-            va_ids = [s for s in ids if s in vpos]
-            tr_i = np.array([pos[s] for s in tr_ids])
-            va_i = np.array([pos[s] for s in va_ids])
-            Xt, Xv = X[tr_i], X[va_i]
-            tr_tpos = np.array([tpos[s] for s in tr_ids])
-            tr_labels = labels[tr_tpos]
-            va_labels = labels[[vpos[s] for s in va_ids]]
-            va_idx = idx[[vpos[s] for s in va_ids]]
-            # folds are assigned on the full train set; subset to this arm's slides
-            fold_a = folds[tr_tpos]
-            fam_a = fam_train[tr_tpos]
-            oof = np.full(len(tr_ids), np.nan)
-            
-            # Parallelize fold fitting
-            fold_args = [(f, Xt, tr_labels, fold_a, fam_a, head, cfg["alpha"]) for f in range(FOLDS)]
-            with mp.Pool(processes=min(FOLDS, mp.cpu_count())) as pool:
-                results = pool.map(_fit_fold, fold_args)
-            for f, preds in results:
-                oof[np.where(fold_a == f)[0]] = preds
-            
-            val_pred = fit_predict(Xt, tr_labels, Xv, head, cfg["alpha"])  # full-train fit
-            ok = np.isfinite(oof)
-            rows.append(
-                {
-                    "head": head,
-                    "arm": label,
-                    "n_train": len(tr_ids),
-                    "n_val": len(va_ids),
-                    "oof_auc": auc(oof, tr_labels),
-                    "oof_mae": float(np.abs(oof[ok] - tr_labels[ok]).mean()) if ok.any() else np.nan,
-                    "val_auc": auc(val_pred, va_labels),
-                    "val_mae": float(np.abs(val_pred - va_idx).mean()),
-                }
-            )
-            val_preds[label] = (va_ids, val_pred)
+            arm_args.append((
+                label, (ids, X, counts), head, cfg["alpha"],
+                train_ids, val.slide_id.to_numpy(), tpos, vpos, labels, idx, folds, fam_train, FOLDS
+            ))
+        
+        # Parallelize across arms (use all available CPUs)
+        with mp.Pool(processes=mp.cpu_count()) as pool:
+            results = pool.map(_fit_arm, arm_args)
+        
+        for row_data, (va_ids, val_pred) in results:
+            rows.append(row_data)
+            val_preds[row_data["arm"]] = (va_ids, val_pred)
 
         df_head = pd.DataFrame([r for r in rows if r["head"] == head])
         rows = [r for r in rows if r["head"] != head]

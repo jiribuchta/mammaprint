@@ -169,7 +169,7 @@ def _fit_fold(args):
 
 
 def _fit_arm(args):
-    """Helper for parallel arm evaluation."""
+    """Helper for parallel arm evaluation (runs in worker process)."""
     label, (ids, X, counts), head, alpha, train_ids, val_ids, tpos, vpos, labels, idx, folds, fam_train, FOLDS = args
     
     pos = {s: i for i, s in enumerate(ids)}
@@ -186,12 +186,16 @@ def _fit_arm(args):
     fam_a = fam_train[tr_tpos]
     oof = np.full(len(tr_ids), np.nan)
     
-    # Parallelize fold fitting within this arm
-    fold_args = [(f, Xt, tr_labels, fold_a, fam_a, head, alpha) for f in range(FOLDS)]
-    with mp.Pool(processes=min(FOLDS, mp.cpu_count())) as pool:
-        results = pool.map(_fit_fold, fold_args)
-    for f, preds in results:
-        oof[np.where(fold_a == f)[0]] = preds
+    # Fit folds sequentially within each arm (avoid nested pools)
+    for f in range(FOLDS):
+        assess = np.where(fold_a == f)[0]
+        fit = np.where(fold_a != f)[0]
+        if not len(assess) or not len(fit):
+            continue
+        fit = fit[purged_fit_mask(fam_a, fit, set(fam_a[assess]))]
+        if not len(fit):
+            continue
+        oof[assess] = fit_predict(Xt[fit], tr_labels[fit], Xt[assess], head, alpha)
     
     val_pred = fit_predict(Xt, tr_labels, Xv, head, alpha)
     ok = np.isfinite(oof)

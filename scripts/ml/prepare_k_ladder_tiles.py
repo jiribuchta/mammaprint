@@ -35,7 +35,8 @@ SCORE_TABLE_URI = "mlflow-artifacts:/3/698ec2dcda3a4b7aa57b250dbbbfaec0/artifact
 ROSTER_PATH = "/mnt/projects/mammaprint/magnification-mask-screen/20261204/report/roster.csv"
 
 # MLflow API endpoint (inside cluster)
-MLFLOW_API = os.environ.get("MLFLOW_TRACKING_URI", "https://mlflow-s3.rationai.cloud.trusted.e-infra.cz")
+# Always use external URL; the internal one (http://mlflow-s3.rationai-mlflow) returns 500 errors
+MLFLOW_API = "https://mlflow-s3.rationai.cloud.trusted.e-infra.cz"
 
 
 def artifact_path(uri: str) -> str:

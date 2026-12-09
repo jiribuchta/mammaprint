@@ -16,7 +16,7 @@ submit_job(
         "cd workdir",
         "uv sync --frozen",
         # run the K-ladder experiment
-        "uv run python -m scripts.ml.run_k_ladder --config configs/experiment/k_ladder.yaml --roster /mnt/projects/mammaprint/magnification-mask-screen/20261204/report/roster.csv --tiles /mnt/projects/mammaprint/k_ladder_tiles --out /mnt/projects/mammaprint/k_ladder_results",
+        "uv run python -m scripts.ml.run_k_ladder --config configs/experiment/k_ladder.yaml --roster /mnt/projects/mammaprint/magnification-mask-screen/20261204/report/roster.csv --tiles /mnt/projects/mammaprint/k_ladder_tiles --scores /mnt/projects/mammaprint/mou_2_224_cancer_mask/tiles.parquet --out /mnt/projects/mammaprint/k_ladder_results",
         # show results
         "cat /mnt/projects/mammaprint/k_ladder_results/summary.csv",
     ],

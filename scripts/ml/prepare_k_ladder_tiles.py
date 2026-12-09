@@ -20,12 +20,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 
+import mlflow
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
-import requests
 import yaml
 
 # MLflow artifact URIs (verified in notebook pod, kubas-cluster)
@@ -34,46 +35,15 @@ EMBED_VAL_URI = "mlflow-artifacts:/3/d47d498ad0524ad2b14a140779a66e4f/artifacts/
 SCORE_TABLE_URI = "mlflow-artifacts:/3/698ec2dcda3a4b7aa57b250dbbbfaec0/artifacts/mou_2_224_cancer_mask"
 ROSTER_PATH = "/mnt/projects/mammaprint/magnification-mask-screen/20261204/report/roster.csv"
 
-# MLflow API endpoint (inside cluster)
-# Use internal MLflow URL (no auth needed inside cluster)
-MLFLOW_API = "http://mlflow-s3.rationai-mlflow"
-
-
-def artifact_path(uri: str) -> str:
-    """mlflow-artifacts:/3/<run>/artifacts/<path> -> API path for GET.
-    
-    The URI already contains /artifacts/, so we extract <run>/<path> and
-    the download function will add the API prefix.
-    """
-    # uri = mlflow-artifacts:/3/<run>/artifacts/<path>
-    # We want: <run>/artifacts/<path> for the API call
-    # Remove 'mlflow-artifacts:/3/' prefix
-    if uri.startswith("mlflow-artifacts:/"):
-        uri = uri[len("mlflow-artifacts:/"):]  # now: '3/<run>/artifacts/<path>'
-    parts = uri.split("/", 1)  # ['3', '<run>/artifacts/<path>']
-    return parts[1] if len(parts) > 1 else uri
-
-
-def list_artifacts(uri: str) -> list[str]:
-    """List artifact paths under a URI directory."""
-    run_id = uri.split("/")[3]
-    artifact_root = "/".join(uri.split("/")[4:])
-    url = f"{MLFLOW_API}/api/2.0/mlflow/artifacts/list"
-    r = requests.get(url, params={"run_id": run_id, "path": artifact_root})
-    r.raise_for_status()
-    return [e["path"] for e in r.json().get("files", [])]
-
 
 def download_artifact(uri: str, local_path: Path) -> None:
-    """Download a single artifact file from MLflow."""
-    api_path = artifact_path(uri)
-    url = f"{MLFLOW_API}/api/2.0/mlflow-artifacts/artifacts/{api_path}"
-    r = requests.get(url, stream=True)
-    r.raise_for_status()
+    """Download a single artifact file from MLflow using the Python client."""
     local_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(local_path, "wb") as f:
-        for chunk in r.iter_content(chunk_size=1024 * 1024):
-            f.write(chunk)
+    downloaded = mlflow.artifacts.download_artifacts(uri)
+    # mlflow.artifacts.download_artifacts returns the path where it downloaded the file
+    if downloaded != str(local_path):
+        # Move the file to the desired location
+        shutil.move(downloaded, local_path)
 
 
 def load_slide_hash_map() -> dict[str, str]:

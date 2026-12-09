@@ -39,11 +39,18 @@ MLFLOW_API = os.environ.get("MLFLOW_TRACKING_URI", "http://mlflow-s3.rationai-ml
 
 
 def artifact_path(uri: str) -> str:
-    """mlflow-artifacts:/3/<run>/artifacts/<path> -> API path for GET."""
-    # strip mlflow-artifacts:/3/ prefix, keep <run>/artifacts/<path>
-    parts = uri.split("/")
-    # parts = ['', 'mlflow-artifacts:', '3', '<run>', 'artifacts', '<path>']
-    return "/".join(parts[3:])
+    """mlflow-artifacts:/3/<run>/artifacts/<path> -> API path for GET.
+    
+    The URI already contains /artifacts/, so we extract <run>/<path> and
+    the download function will add the API prefix.
+    """
+    # uri = mlflow-artifacts:/3/<run>/artifacts/<path>
+    # We want: <run>/artifacts/<path> for the API call
+    # Remove 'mlflow-artifacts:/3/' prefix
+    if uri.startswith("mlflow-artifacts:/"):
+        uri = uri[len("mlflow-artifacts:/"):]  # now: '3/<run>/artifacts/<path>'
+    parts = uri.split("/", 1)  # ['3', '<run>/artifacts/<path>']
+    return parts[1] if len(parts) > 1 else uri
 
 
 def list_artifacts(uri: str) -> list[str]:

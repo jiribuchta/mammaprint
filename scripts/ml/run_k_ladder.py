@@ -408,6 +408,7 @@ def self_test(tmp: Path) -> int:
 
 
 def run(roster_path: Path, tiles_dir: Path, cfg: dict, out: Path, scores_table: Optional[Path] = None) -> int:
+    out.mkdir(parents=True, exist_ok=True)
     roster = pd.read_csv(roster_path)
     if "family" not in roster.columns:
         # E86 roster has record_num only; family = canonical_family(record_num)

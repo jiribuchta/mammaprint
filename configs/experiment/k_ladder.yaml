@@ -1,0 +1,56 @@
+# K-ladder experiment — HYPOTHESIS_tile_count.md
+# Extends the E85/E86 paired-ridge harness with tile count K as the only factor.
+# Everything below the experiment block is documentation/paths for the cluster run;
+# run_k_ladder.py consumes only `experiment`.
+#
+# VERIFIED DATA SOURCES (checked 2026-12 inside the notebook pod, kubas-cluster):
+#   roster:  /mnt/projects/mammaprint/magnification-mask-screen/20261204/report/roster.csv
+#            (slide_id, record_num, split, fold — family = canonical_family(record_num),
+#             scripts/ml/record_families.py: strip -N suffix, normalise YYYY/NNNNN)
+#   tiles:   mlflow-artifacts:/3/b88229631c214c8e8d1161ce5f2ef23b/artifacts/l2_cancer_mask_5_embed_train
+#            mlflow-artifacts:/3/d47d498ad0524ad2b14a140779a66e4f/artifacts/l2_cancer_mask_5_embed_val
+#            one parquet per slide (x, y, embedding[2560 float]); bags 55..39481 tiles,
+#            median ~7000 — NOT capped at 3000 (the 3000 cap was an L1 card note)
+#   scores:  mlflow-artifacts:/3/698ec2dcda3a4b7aa57b250dbbbfaec0/artifacts/mou_2_224_cancer_mask
+#            tiles.parquet (16.2M rows: slide_id=hash, x, y, cancer_overlap, ...)
+#            slides.parquet (id=hash, path=*.mrxs)
+#            join: basename(slides.path, '.mrxs') == roster.slide_id == embed filename;
+#            (x,y) subset-match verified on 2024_02851-1: all 5518 embedded tiles have
+#            cancer_overlap >= 0.501 (the cancer_mask_5 gate)
+#   labels:  mammaprint_index ships inside tiles.parquet and data_mapping.csv
+
+experiment:
+  # K values; parent (all tiles) is always the reference arm. Slides with fewer
+  # than K tiles are excluded from that K's arms only (per-arm subsets, paired
+  # CIs use the same subset). Real bags: 1 slide <100, 16 <1000, 183 <3000 tiles.
+  k_values: [100, 300, 1000, 3000]
+  alpha: 100        # registry cap, same as E85/E86 fits
+  folds: 5          # family-purged grouped folds
+  seed: 42          # registry seed; random-K reps derive from it
+  heads: [ridge, logistic]  # ridge = E86 closed-form; logistic = sklearn C=1.0
+                            # (different inductive bias; never compared across heads on penalty)
+
+# --- cluster run parameters (fill in; not read by the script) ---
+parent_dataset:
+  level: l2
+  mask: cancer_mask_5        # threshold 0.5, per closed selection hypothesis
+  tile_archive: "mlflow-artifacts:/3/b88229631c214c8e8d1161ce5f2ef23b/artifacts/l2_cancer_mask_5_embed_train"
+  score_table: "mlflow-artifacts:/3/698ec2dcda3a4b7aa57b250dbbbfaec0/artifacts/mou_2_224_cancer_mask/tiles.parquet"
+  note: >
+    Score join is VERIFIED (see header). A prep step must download each slide's
+    embed parquet + join cancer_overlap from tiles.parquet on (slide hash, x, y)
+    into <slide_id>.parquet with columns x, y, embedding, score — run as a
+    cluster job (train side is 118 GB), same pattern as E86's pool job.
+
+inputs:
+  roster: "<cluster>/roster.csv"          # slide_id, split, record, family
+  tiles_dir: "<cluster>/k_ladder_tiles"   # <slide_id>.parquet: x,y,embedding,score
+  output: "<cluster>/k_ladder_out"
+
+evaluation:
+  cohort: archived_validation_304   # retrospective; registry says so — pair CIs
+  metrics: [auroc, index_mae]
+  decision_rules:                    # pre-registered, see HYPOTHESIS_tile_count.md
+    saturation: "abs(dAUROC) < 0.005 between consecutive K"
+    h2_top_beats_random: "top-K > random-K by > 0.005 AUROC in 3+ of 5 folds"
+    null_H3: "flat curve: all consecutive-K deltas < 0.005 incl. 100->300"

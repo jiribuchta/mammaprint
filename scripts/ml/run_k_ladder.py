@@ -265,23 +265,71 @@ def verdicts(df: pd.DataFrame) -> dict:
     return out
 
 
-def load_tiles(tiles_dir: Path) -> dict:
+def load_tiles(tiles_dir: Path, scores_table_path: Optional[Path] = None) -> dict:
+    """Load tile archives. If scores_table_path is provided, join scores on-the-fly
+    from {slide_id}_embed.parquet files. Otherwise expect {slide_id}.parquet with scores."""
     import pyarrow.parquet as pq
 
     tiles = {}
-    for p in sorted(tiles_dir.glob("*.parquet")):
-        table = pq.read_table(p, columns=["x", "y", "embedding", "score"])
-        if sorted(table.column_names) != ["embedding", "score", "x", "y"]:
-            raise ValueError(f"{p}: expected columns x, y, embedding, score")
-        emb = (
-            np.stack([np.asarray(v, dtype=np.float32) for v in table.column("embedding")])
-            if len(table)
-            else np.empty((0, 0), dtype=np.float32)
-        )
-        tiles[p.stem] = {
-            "embedding": emb,
-            "score": table.column("score").to_numpy(zero_copy_only=False).astype(float),
-        }
+    
+    # Load scores table once if joining on-the-fly
+    scores_df = None
+    if scores_table_path:
+        scores_df = pd.read_parquet(scores_table_path)
+        # Build hash -> scores mapping
+        slides_df = pd.read_parquet(scores_table_path.parent / "slides.parquet")
+        hash_to_scores = {}
+        for _, row in slides_df.iterrows():
+            slide_id = Path(row.path).stem
+            slide_hash = row.id
+            slide_scores = scores_df[scores_df.slide_id == slide_hash]
+            hash_to_scores[slide_id] = slide_scores
+    
+    # Find parquet files (either {slide_id}.parquet or {slide_id}_embed.parquet)
+    parquet_files = list(tiles_dir.glob("*.parquet"))
+    embed_files = [p for p in parquet_files if p.stem.endswith("_embed")]
+    final_files = [p for p in parquet_files if not p.stem.endswith("_embed")]
+    
+    if final_files:
+        # Use final files with scores already joined
+        for p in sorted(final_files):
+            table = pq.read_table(p, columns=["x", "y", "embedding", "score"])
+            emb = (
+                np.stack([np.asarray(v, dtype=np.float32) for v in table.column("embedding")])
+                if len(table)
+                else np.empty((0, 0), dtype=np.float32)
+            )
+            tiles[p.stem] = {
+                "embedding": emb,
+                "score": table.column("score").to_numpy(zero_copy_only=False).astype(float),
+            }
+    elif embed_files and scores_df is not None:
+        # Join scores on-the-fly from _embed.parquet files
+        for p in sorted(embed_files):
+            slide_id = p.stem.replace("_embed", "")
+            table = pq.read_table(p, columns=["x", "y", "embedding"])
+            emb = (
+                np.stack([np.asarray(v, dtype=np.float32) for v in table.column("embedding")])
+                if len(table)
+                else np.empty((0, 0), dtype=np.float32)
+            )
+            
+            # Join scores
+            embed_df = pd.DataFrame({"x": table.column("x").to_pylist(), "y": table.column("y").to_pylist()})
+            slide_scores = hash_to_scores.get(slide_id)
+            if slide_scores is not None:
+                merged = embed_df.merge(slide_scores[["x", "y", "cancer_overlap"]], on=["x", "y"], how="left")
+                scores = merged["cancer_overlap"].fillna(0.0).to_numpy().astype(float)
+            else:
+                scores = np.zeros(len(embed_df), dtype=float)
+            
+            tiles[slide_id] = {
+                "embedding": emb,
+                "score": scores,
+            }
+    else:
+        raise SystemExit(f"No parquet tile archives under {tiles_dir} (or missing scores table)")
+    
     if not tiles:
         raise SystemExit(f"No parquet tile archives under {tiles_dir}")
     return tiles
@@ -337,7 +385,7 @@ def self_test(tmp: Path) -> int:
     return rc
 
 
-def run(roster_path: Path, tiles_dir: Path, cfg: dict, out: Path) -> int:
+def run(roster_path: Path, tiles_dir: Path, cfg: dict, out: Path, scores_table: Optional[Path] = None) -> int:
     roster = pd.read_csv(roster_path)
     if "family" not in roster.columns:
         # E86 roster has record_num only; family = canonical_family(record_num)
@@ -357,7 +405,7 @@ def run(roster_path: Path, tiles_dir: Path, cfg: dict, out: Path) -> int:
     else:
         roster["family"] = roster["family"].astype(str)
 
-    tiles = load_tiles(tiles_dir)
+    tiles = load_tiles(tiles_dir, scores_table)
     missing = set(roster.slide_id) - set(tiles)
     if missing:
         raise SystemExit(f"{len(missing)} roster slides have no tile archive")
@@ -386,6 +434,7 @@ def main() -> None:
     ap.add_argument("--config", type=Path, help="k_ladder.yaml")
     ap.add_argument("--roster", type=Path)
     ap.add_argument("--tiles", type=Path)
+    ap.add_argument("--scores", type=Path, help="scores.parquet for on-the-fly join (optional)")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
@@ -397,7 +446,7 @@ def main() -> None:
             raise SystemExit(self_test(Path(td)))
 
     cfg = yaml.safe_load(args.config.read_text())
-    raise SystemExit(run(args.roster, args.tiles, {**cfg["experiment"], "draws": BOOTSTRAP_DRAWS}, args.out))
+    raise SystemExit(run(args.roster, args.tiles, {**cfg["experiment"], "draws": BOOTSTRAP_DRAWS}, args.out, args.scores))
 
 
 if __name__ == "__main__":

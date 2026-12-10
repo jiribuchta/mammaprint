@@ -71,10 +71,10 @@ def train_model_batch(batch_data: list, cfg: dict) -> dict:
 
 
 def run_ray_experiment(tiles_dir: Path, scores_table: Path, cfg: dict, out: Path):
-    """Run the Ray-based experiment."""
+    """Run the Ray-based experiment with optimized memory usage."""
     out.mkdir(parents=True, exist_ok=True)
     
-    # Initialize Ray
+    # Initialize Ray with default settings (let Ray manage memory optimally)
     ray.init(ignore_reinit_error=True)
     
     print(f"Ray initialized with {ray.cluster_resources()} resources")
@@ -94,20 +94,38 @@ def run_ray_experiment(tiles_dir: Path, scores_table: Path, cfg: dict, out: Path
     tile_paths = [str(p) for p in tiles_dir.glob("*_embed.parquet")]
     print(f"Found {len(tile_paths)} tiles")
     
-    # Distribute loading across actors
-    chunk_size = len(tile_paths) // num_actors
-    chunks = [tile_paths[i:i + chunk_size] for i in range(0, len(tile_paths), chunk_size)]
+    # Process in smaller batches to reduce memory pressure and spilling
+    batch_size = 100  # Process 100 tiles at a time
+    batches = [tile_paths[i:i + batch_size] for i in range(0, len(tile_paths), batch_size)]
     
-    # Load data in parallel
-    load_futures = []
-    for i, (loader, chunk) in enumerate(zip(data_loaders, chunks)):
-        print(f"Actor {i}: Loading {len(chunk)} tiles")
-        futures = [loader.load_tile.remote(path) for path in chunk]
-        load_futures.extend(futures)
+    print(f"Processing {len(batches)} batches of ~{batch_size} tiles each")
     
-    # Wait for all loading to complete
-    print("Waiting for data loading to complete...")
-    results = ray.get(load_futures)
+    all_results = []
+    for batch_idx, batch in enumerate(batches):
+        print(f"Processing batch {batch_idx + 1}/{len(batches)} ({len(batch)} tiles)")
+        
+        # Distribute batch across actors
+        chunk_size = len(batch) // num_actors
+        chunks = [batch[i:i + chunk_size] for i in range(0, len(batch), chunk_size)]
+        
+        # Load batch in parallel
+        load_futures = []
+        for i, (loader, chunk) in enumerate(zip(data_loaders, chunks)):
+            futures = [loader.load_tile.remote(path) for path in chunk]
+            load_futures.extend(futures)
+        
+        # Wait for batch to complete
+        batch_results = ray.get(load_futures)
+        
+        # Filter out None results and add to results
+        valid_results = [r for r in batch_results if r is not None]
+        all_results.extend(valid_results)
+        
+        print(f"Batch {batch_idx + 1} complete: {len(valid_results)} tiles loaded")
+        
+        # Force garbage collection to free memory between batches
+        import gc
+        gc.collect()
     
     # Filter out None results
     valid_results = [r for r in results if r is not None]

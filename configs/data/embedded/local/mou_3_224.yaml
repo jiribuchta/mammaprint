@@ -1,0 +1,13 @@
+# @package dataset.levels.3
+# Local (mounted-filesystem) embedding card for the mou_3_224 scale.
+# Unlike the MLflow cards, these embeddings are NOT pre-split: every slide's
+# <stem>.parquet lives in one directory, so the dataset applies data_mapping's
+# `split` column itself (see SingleScaleDataset's root_dir branch).
+# NOTE: the @package directive must precede any plain comments — Hydra's header
+# parser stops at the first non-"# @" line.
+defaults:
+  - /data/levels/l3@_here_
+  - _self_
+
+name: mou_3_224_local
+root_dir: /mnt/projects/mammaprint/embeddings4/mou_3_224

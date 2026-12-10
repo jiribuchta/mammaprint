@@ -1,0 +1,49 @@
+# @package _global_
+# Strong MIL baseline on LOCAL level-2 (mou_2_224) embeddings: identity encoder
+# (frozen) -> gated-attention pooling -> MLP head -> BCE on luminal A/B.
+defaults:
+  - /ml: module
+  - /ml/encoder@ml.encoder: identity
+  - /ml/aggregator@ml.aggregator: attention
+  - /ml/head@ml.head: mlp
+  - /ml/output_activation@ml.output_activation: identity
+  - /ml/loss@ml.loss: bce
+  - /ml/optimizer@ml.optimizer: adam
+  - /ml/lr_scheduler@ml.lr_scheduler: reduce_lr_on_plateau
+  - /ml/metrics:
+      - binary_accuracy
+      - binary_auroc
+      - binary_f1
+      - binary_precision
+      - binary_recall
+      - binary_specificity
+  - /trainer: default
+  - /data: _template
+  - /data/embedded: local/mou_2_224
+  - _self_
+
+label_mode: type
+feature_dim: 2560  # Virchow2 embedding size
+
+# Parallelise per-slide parquet reads (bags are variable-length, batch_size stays 1).
+datamodule:
+  num_workers: 8
+
+# Keep the best checkpoint on shared storage (the job pod is ephemeral).
+trainer:
+  default_root_dir: /mnt/projects/mammaprint/ml_baselines_20261211/l2_attention
+
+metadata:
+  experiment_name: MammaPrint
+  run_name: Baseline — attention-MIL luminal A/B (local level-2 mou_2_224)
+  description: |
+    Strong MIL baseline over frozen local level-2 (mou_2_224) Virchow2 tile
+    embeddings: gated-attention pooling + MLP head, binary luminal A/B (BCE).
+  hyperparams:
+    encoder: ${ml.encoder._target_}
+    aggregator: ${ml.aggregator._target_}
+    head: ${ml.head._target_}
+    loss: ${ml.loss._target_}
+    lr: ${ml.optimizer.lr}
+    batch_size: ${datamodule.batch_size}
+    max_epochs: ${trainer.max_epochs}

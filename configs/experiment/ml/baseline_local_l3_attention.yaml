@@ -1,0 +1,48 @@
+# @package _global_
+# Scale comparison vs baseline_local_l2_attention: identical model, but the LOCAL
+# level-3 (mou_3_224) embeddings instead of level-2. Only the data card differs.
+defaults:
+  - /ml: module
+  - /ml/encoder@ml.encoder: identity
+  - /ml/aggregator@ml.aggregator: attention
+  - /ml/head@ml.head: mlp
+  - /ml/output_activation@ml.output_activation: identity
+  - /ml/loss@ml.loss: bce
+  - /ml/optimizer@ml.optimizer: adam
+  - /ml/lr_scheduler@ml.lr_scheduler: reduce_lr_on_plateau
+  - /ml/metrics:
+      - binary_accuracy
+      - binary_auroc
+      - binary_f1
+      - binary_precision
+      - binary_recall
+      - binary_specificity
+  - /trainer: default
+  - /data: _template
+  - /data/embedded: local/mou_3_224
+  - _self_
+
+label_mode: type
+feature_dim: 2560  # Virchow2 embedding size
+
+datamodule:
+  num_workers: 8
+
+# Keep the best checkpoint on shared storage (the job pod is ephemeral).
+trainer:
+  default_root_dir: /mnt/projects/mammaprint/ml_baselines_20261211/l3_attention
+
+metadata:
+  experiment_name: MammaPrint
+  run_name: Baseline — attention-MIL luminal A/B (local level-3 mou_3_224)
+  description: |
+    Scale comparison with baseline_local_l2_attention: same gated-attention MIL +
+    MLP head, but over frozen local level-3 (mou_3_224) Virchow2 embeddings.
+  hyperparams:
+    encoder: ${ml.encoder._target_}
+    aggregator: ${ml.aggregator._target_}
+    head: ${ml.head._target_}
+    loss: ${ml.loss._target_}
+    lr: ${ml.optimizer.lr}
+    batch_size: ${datamodule.batch_size}
+    max_epochs: ${trainer.max_epochs}

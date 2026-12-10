@@ -34,9 +34,13 @@ class SingleScaleDataset(Dataset[MILSample]):
     """Per-slide flat bags of precomputed tile embeddings (one level).
 
     Args:
-        split: Which split to load (``train``/``val``/``test``); selects the level
-            card's ``uris[split]`` (a pure, pre-split artifact).
-        levels: A one-entry level map. The entry's ``uris`` maps ``split -> URI``.
+        split: Which split to load (``train``/``val``/``test``). With MLflow ``uris``
+            this selects the level card's ``uris[split]`` (a pure, pre-split
+            artifact); with a local ``root_dir`` it filters ``data_mapping``'s
+            ``split`` column instead.
+        levels: A one-entry level map. The entry carries either ``uris``
+            (``split -> artifact URI``) or ``root_dir`` (a local directory of
+            ``<stem>.parquet`` bags), not both.
         data_mapping: Label CSV path (type/index labels, joined by slide stem).
         label_mode: ``"type"`` (classification) or ``"index"`` (regression).
     """
@@ -56,13 +60,24 @@ class SingleScaleDataset(Dataset[MILSample]):
         self.label_mode = LabelMode(label_mode)
         (level, card) = next(iter(levels.items()))
         self.level = int(level)
-
-        uri = split_uri(dict(card), "uris", split, self.level)
-        self.embeddings_dir = download_level_sources({self.level: uri})[self.level]
+        card = dict(card)
 
         slides = load_labeled_slides(data_mapping, self.label_mode)
-        present = available_slides({self.level: self.embeddings_dir})
-        self.slides = slides[slides["name"].isin(present)].reset_index(drop=True)
+        root_dir = card.get("root_dir")
+
+        if root_dir is not None:
+            # Local directory holds every slide's parquet in one place (NOT pre-split),
+            # so read from it directly and apply data_mapping's `split` column here.
+            self.embeddings_dir = Path(root_dir)
+            present = available_slides({self.level: self.embeddings_dir})
+            self.slides = slides[
+                slides["name"].isin(present) & (slides["split"] == split)
+            ].reset_index(drop=True)
+        else:
+            uri = split_uri(card, "uris", split, self.level)
+            self.embeddings_dir = download_level_sources({self.level: uri})[self.level]
+            present = available_slides({self.level: self.embeddings_dir})
+            self.slides = slides[slides["name"].isin(present)].reset_index(drop=True)
 
     def __len__(self) -> int:
         return len(self.slides)

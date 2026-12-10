@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from torch import Tensor
 
@@ -22,18 +22,26 @@ class SlideMetadata(TypedDict):
 
 
 class LevelSpec(TypedDict):
-    """One pyramid level's data card: physical facts + per-split artifact locations.
+    """One pyramid level's data card: physical facts + embedding locations.
 
     Authored once per preprocessing artifact (a ``configs/data/tiled/*.yaml`` card).
-    ``uris`` maps ``split -> embedding artifact URI`` (``train``/``val``/``test``);
-    ``raw_uris`` (optional) does the same for the raw-tile artifact. Per-split URIs
-    because the split is materialised into physically separate artifacts by
-    ``scripts/preprocessing/split_dataset.py``.
+    The embeddings come from ONE of two sources:
+
+    * ``uris`` — maps ``split -> embedding artifact URI`` (``train``/``val``/``test``),
+      pointing at physically separate pre-split artifacts produced by
+      ``scripts/preprocessing/split_dataset.py``.
+    * ``root_dir`` — a local directory holding every slide's ``<stem>.parquet`` in one
+      place (NOT pre-split). Used when the embeddings live on a mounted filesystem
+      instead of MLflow; the dataset then applies the ``split`` column of
+      ``data_mapping.csv`` itself.
+
+    ``raw_uris`` (optional) maps ``split -> raw-tile artifact URI``.
     """
 
     mpp: float
     tile_extent: int
-    uris: Mapping[str, str]
+    uris: NotRequired[Mapping[str, str]]
+    root_dir: NotRequired[str]
 
 
 # ── Single-level types (always shipped) ──────────────────────────────────────

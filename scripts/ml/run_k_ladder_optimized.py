@@ -62,6 +62,16 @@ def load_single_tile(args):
         return None
 
 
+def load_chunk(args_list):
+    """Load a chunk of tiles sequentially within one process."""
+    results = []
+    for args in args_list:
+        result = load_single_tile(args)
+        if result:
+            results.append(result)
+    return results
+
+
 def load_tiles_parallel(tiles_dir: Path, scores_table: Optional[Path] = None, max_workers: int = 8) -> dict:
     """Load tile archives in parallel with optimized I/O."""
     tile_paths = sorted(tiles_dir.glob("*_embed.parquet"))
@@ -87,17 +97,8 @@ def load_tiles_parallel(tiles_dir: Path, scores_table: Optional[Path] = None, ma
     chunk_size = len(tile_paths) // (max_workers * 2)  # 2 chunks per worker
     chunks = [args_list[i:i + chunk_size] for i in range(0, len(args_list), chunk_size)]
     
-    def load_chunk(chunk_args):
-        """Load a chunk of tiles sequentially within one process."""
-        results = []
-        for args in chunk_args:
-            result = load_single_tile(args)
-            if result:
-                results.append(result)
-        return results
-    
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        # Submit all chunks
+        # Submit all chunks using module-level function
         futures = [executor.submit(load_chunk, chunk) for chunk in chunks]
         
         for i, future in enumerate(as_completed(futures), 1):

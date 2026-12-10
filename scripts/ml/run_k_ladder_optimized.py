@@ -33,18 +33,16 @@ def load_single_tile(args):
         # Join scores if needed - do this efficiently
         if scores_df is not None and not emb.empty:
             if join_on_score:
-                # Join from scores table using merge_asof for better performance
+                # Join from scores table using regular merge (more reliable than merge_asof for multiple keys)
                 # Sort both by coordinates for efficient merge
                 emb_sorted = emb.sort_values(["x", "y"]).reset_index(drop=True)
                 scores_sorted = scores_df.sort_values(["x", "y"]).reset_index(drop=True)
                 
-                # Use merge_asof for efficient spatial join
-                emb_merged = pd.merge_asof(
-                    emb_sorted,
+                # Use regular merge for spatial join
+                emb_merged = emb_sorted.merge(
                     scores_sorted[["x", "y", "cancer_overlap"]],
                     on=["x", "y"],
-                    direction="nearest",
-                    tolerance=1
+                    how="left"
                 )
                 emb["cancer_overlap"] = emb_merged["cancer_overlap"].fillna(0.0)
             else:
@@ -406,6 +404,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     
     with open(args.config) as f:
-        cfg = yaml.safe_load(f)
+        cfg_full = yaml.safe_load(f)
+    
+    # Extract experiment section like the original script does
+    cfg = {**cfg_full["experiment"], "draws": 2000}
     
     run_optimized(args.roster, args.tiles, args.scores, cfg, args.out, args.use_cache)

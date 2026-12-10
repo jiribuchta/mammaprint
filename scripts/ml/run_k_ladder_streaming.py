@@ -87,7 +87,7 @@ def process_slide(path: str, k_values) -> tuple:
     return slide_id, n, _arm_means(emb, score, k_values)
 
 
-def run(roster_path: Path, tiles_dir: Path, cfg: dict, out: Path, scores_table: Path | None, workers: int = 8) -> int:
+def run(roster_path: Path, tiles_dirs: list[Path], cfg: dict, out: Path, scores_table: Path | None, workers: int = 8) -> int:
     global _SCORES
     out.mkdir(parents=True, exist_ok=True)
 
@@ -106,9 +106,10 @@ def run(roster_path: Path, tiles_dir: Path, cfg: dict, out: Path, scores_table: 
     else:
         roster["family"] = roster["family"].astype(str)
 
-    files = sorted(tiles_dir.glob("*_embed.parquet"))
+    # train dirs use {slide_id}_embed.parquet, prepared val dirs use {slide_id}.parquet
+    files = sorted(p for d in tiles_dirs for pat in ("*_embed.parquet", "*.parquet") for p in d.glob(pat))
     if not files:
-        raise SystemExit(f"No *_embed.parquet tile archives under {tiles_dir}")
+        raise SystemExit(f"No tile archives under {tiles_dirs}")
     if scores_table is None:
         raise SystemExit("Streaming mode requires --scores for the on-the-fly join")
 
@@ -187,7 +188,7 @@ def self_test(tmp: Path) -> int:
     pd.DataFrame(slide_rows).to_parquet(scores_dir / "slides.parquet")
 
     cfg = {"k_values": [50, 100], "alpha": ALPHA, "heads": ["ridge"], "folds": FOLDS}
-    rc = run(tmp / "roster.csv", tiles_dir, cfg, out, scores_dir / "tiles.parquet", workers=2)
+    rc = run(tmp / "roster.csv", [tiles_dir], cfg, out, scores_dir / "tiles.parquet", workers=2)
     assert rc == 0
     assert (out / "results.csv").exists()
 
@@ -232,7 +233,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", type=Path, help="k_ladder.yaml")
     ap.add_argument("--roster", type=Path)
-    ap.add_argument("--tiles", type=Path)
+    ap.add_argument("--tiles", type=Path, nargs="+", help="tile archive dirs (train and/or val)")
     ap.add_argument("--scores", type=Path, help="scores parquet for the on-the-fly join")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--workers", type=int, default=8)

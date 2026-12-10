@@ -212,7 +212,7 @@ def _fit_arm(args):
     }, (va_ids, val_pred)
 
 
-def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict, checkpoint_dir: Optional[Path] = None) -> pd.DataFrame:
     """Per-arm slide subsets (a K arm only covers slides with >= K tiles);
     paired CIs always compare against the parent on the SAME val subset."""
     train = roster[roster.split == "train"].reset_index(drop=True)
@@ -226,24 +226,58 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     folds = family_folds(fam_train)
 
     rows = []
+    val_preds: dict[str, tuple[list, np.ndarray]] = {}
+    
+    # Load checkpoint if exists
+    completed_arms = set()
+    if checkpoint_dir and (checkpoint_dir / "checkpoint.json").exists():
+        import json
+        checkpoint = json.loads((checkpoint_dir / "checkpoint.json").read_text())
+        completed_arms = set(checkpoint.get("completed_arms", []))
+        if (checkpoint_dir / "partial_results.csv").exists():
+            partial_df = pd.read_csv(checkpoint_dir / "partial_results.csv")
+            rows = partial_df.to_dict("records")
+        print(f"[CHECKPOINT] Resuming from {len(completed_arms)} completed arms")
+    
     for head in cfg.get("heads", ["ridge"]):
-        val_preds: dict[str, tuple[list, np.ndarray]] = {}
-        
         # Prepare all arm arguments
         arm_args = []
         for label, (ids, X, counts) in arms.items():
+            if label in completed_arms:
+                continue  # Skip already completed arms
             arm_args.append((
                 label, (ids, X, counts), head, cfg["alpha"],
                 train_ids, val.slide_id.to_numpy(), tpos, vpos, labels, idx, folds, fam_train, FOLDS
             ))
         
-        # Parallelize across arms (use all available CPUs)
-        with mp.Pool(processes=mp.cpu_count()) as pool:
-            results = pool.map(_fit_arm, arm_args)
+        if not arm_args:
+            continue
         
-        for row_data, (va_ids, val_pred) in results:
-            rows.append(row_data)
-            val_preds[row_data["arm"]] = (va_ids, val_pred)
+        # Process arms in batches to avoid OOM
+        batch_size = 4  # Process 4 arms at a time
+        for i in range(0, len(arm_args), batch_size):
+            batch = arm_args[i:i + batch_size]
+            print(f"[BATCH] Processing arms {i+1}-{min(i+batch_size, len(arm_args))}/{len(arm_args)}")
+            
+            # Parallelize across arms in this batch
+            with mp.Pool(processes=min(len(batch), mp.cpu_count())) as pool:
+                results = pool.map(_fit_arm, batch)
+            
+            for row_data, (va_ids, val_pred) in results:
+                rows.append(row_data)
+                val_preds[row_data["arm"]] = (va_ids, val_pred)
+                
+                # Save checkpoint after each arm
+                if checkpoint_dir:
+                    import json
+                    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                    completed_arms.add(row_data["arm"])
+                    (checkpoint_dir / "checkpoint.json").write_text(json.dumps({
+                        "completed_arms": list(completed_arms),
+                        "total_arms": len(arms) * len(cfg.get("heads", ["ridge"]))
+                    }))
+                    pd.DataFrame(rows).to_csv(checkpoint_dir / "partial_results.csv", index=False)
+                    print(f"[CHECKPOINT] Saved arm {row_data['arm']} ({len(completed_arms)} completed)")
 
         df_head = pd.DataFrame([r for r in rows if r["head"] == head])
         rows = [r for r in rows if r["head"] != head]
@@ -440,7 +474,10 @@ def run(roster_path: Path, tiles_dir: Path, cfg: dict, out: Path, scores_table: 
     print(f"[precondition] slides below min K: {len(thin)} {dict(list(thin.items())[:5])}")
 
     arms = build_means(tiles, cfg)
-    df = evaluate(arms, roster, cfg)
+    
+    # Use checkpoint directory for resumability
+    checkpoint_dir = out / "checkpoint"
+    df = evaluate(arms, roster, cfg, checkpoint_dir)
     v = verdicts(df)
 
     df.to_csv(out / "results.csv", index=False)

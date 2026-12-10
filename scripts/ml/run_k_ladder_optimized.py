@@ -27,36 +27,34 @@ def load_single_tile(args):
     tile_path, scores_df, join_on_score = args
     
     try:
-        # Use memory mapping for large files to reduce memory overhead
-        emb = pd.read_parquet(tile_path, memory_map=True)
-        emb = emb[emb["score"].notna()].copy()
+        # Read only the columns we need (x, y, embedding) - score is not in _embed.parquet
+        emb = pd.read_parquet(tile_path, columns=["x", "y", "embedding"], memory_map=True)
         
         # Join scores if needed - do this efficiently
         if scores_df is not None and not emb.empty:
-            if "cancer_overlap" not in emb.columns:
+            if join_on_score:
                 # Join from scores table using merge_asof for better performance
-                if join_on_score:
-                    # Sort both by coordinates for efficient merge
-                    emb_sorted = emb.sort_values(["x", "y"]).reset_index(drop=True)
-                    scores_sorted = scores_df.sort_values(["x", "y"]).reset_index(drop=True)
-                    
-                    # Use merge_asof for efficient spatial join
-                    emb_merged = pd.merge_asof(
-                        emb_sorted,
-                        scores_sorted[["x", "y", "cancer_overlap"]],
-                        on=["x", "y"],
-                        direction="nearest",
-                        tolerance=1
-                    )
-                    emb["cancer_overlap"] = emb_merged["cancer_overlap"].fillna(0.0)
-                else:
-                    # Fallback: use score as cancer_overlap
-                    emb["cancer_overlap"] = emb["score"]
+                # Sort both by coordinates for efficient merge
+                emb_sorted = emb.sort_values(["x", "y"]).reset_index(drop=True)
+                scores_sorted = scores_df.sort_values(["x", "y"]).reset_index(drop=True)
+                
+                # Use merge_asof for efficient spatial join
+                emb_merged = pd.merge_asof(
+                    emb_sorted,
+                    scores_sorted[["x", "y", "cancer_overlap"]],
+                    on=["x", "y"],
+                    direction="nearest",
+                    tolerance=1
+                )
+                emb["cancer_overlap"] = emb_merged["cancer_overlap"].fillna(0.0)
             else:
-                # Scores already joined
-                pass
+                # Fallback: use zeros if no scores
+                emb["cancer_overlap"] = np.zeros(len(emb), dtype=float)
+        else:
+            # If no scores, use zeros
+            emb["cancer_overlap"] = np.zeros(len(emb), dtype=float)
         
-        return tile_path.stem, emb[["embedding", "score", "cancer_overlap"]].to_dict("list")
+        return tile_path.stem, emb[["embedding", "cancer_overlap"]].to_dict("list")
     except Exception as e:
         print(f"Error loading {tile_path}: {e}")
         return None
@@ -106,8 +104,9 @@ def load_tiles_parallel(tiles_dir: Path, scores_table: Optional[Path] = None, ma
             for slide_id, tile_data in chunk_results:
                 tiles[slide_id] = {
                     "embedding": np.array(tile_data["embedding"]),
-                    "score": np.array(tile_data["score"]),
                     "cancer_overlap": np.array(tile_data["cancer_overlap"]),
+                    # Use cancer_overlap as score for compatibility
+                    "score": np.array(tile_data["cancer_overlap"]),
                 }
             
             if i % 4 == 0:  # Report progress every 4 chunks

@@ -136,6 +136,11 @@ def run(roster_path: Path, tiles_dirs: list[Path], cfg: dict, out: Path, scores_
         for label, (ids, xs, cs) in arms.items()
     }
 
+    no_score = [sid for sid, _, _ in results if sid not in _SCORES]
+    if no_score:
+        print(f"[WARN] {len(no_score)} slides have no cancer scores in the score table "
+              f"(topK arms are arbitrary for them): {no_score[:5]} ...")
+
     missing = set(roster.slide_id) - {r[0] for r in results}
     if missing:
         raise SystemExit(f"{len(missing)} roster slides have no tile archive")

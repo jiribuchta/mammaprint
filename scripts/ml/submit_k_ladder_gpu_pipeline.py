@@ -9,7 +9,7 @@ submit_job(
     public=False,
     cpu=8,
     memory="64Gi",  # Less memory needed with streaming
-    gpu="nvidia.com/mig-1g.5gb",  # Use smallest GPU
+    gpu="mig-1g.10gb",  # Use smallest MIG GPU
     storage=[storage.secure.DATA, storage.secure.PROJECTS],
     script=[
         "git clone --depth 1 -b feat/k-ladder-experiment https://github.com/jiribuchta/mammaprint.git workdir",

@@ -9,7 +9,7 @@ submit_job(
     public=False,
     cpu=2,  # Small test
     memory="8Gi",  # Small test
-    gpu="nvidia.com/mig-1g.5gb",  # Test GPU
+    gpu="mig-1g.10gb",  # Test GPU (smallest MIG)
     storage=[storage.secure.DATA, storage.secure.PROJECTS],
     script=[
         "git clone --depth 1 -b feat/k-ladder-experiment https://github.com/jiribuchta/mammaprint.git workdir",

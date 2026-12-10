@@ -33,6 +33,10 @@ FOLDS = 5
 BOOTSTRAP_DRAWS = 1000
 SATURATION_DELTA = 0.005  # H1: first K whose AUROC gain over previous K is < this
 RANDOM_REPS = 5
+# Checkpoint format version. Scheme 1 keyed completed arms and val predictions by
+# arm label only; with >1 head those keys collide (head 2 skips every arm, its CI
+# block then sees an empty frame). Scheme 2 keys them per head.
+CHECKPOINT_SCHEME = 2
 
 
 # ---------------------------------------------------------------- folds (E86 conventions)
@@ -234,32 +238,38 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict, checkpoint_dir: Option
     if checkpoint_dir and (checkpoint_dir / "checkpoint.json").exists():
         import json
         checkpoint = json.loads((checkpoint_dir / "checkpoint.json").read_text())
-        completed_arms = set(checkpoint.get("completed_arms", []))
-        if (checkpoint_dir / "partial_results.csv").exists():
-            partial_df = pd.read_csv(checkpoint_dir / "partial_results.csv")
-            rows = partial_df.to_dict("records")
-        # CIs are recomputed for EVERY arm of a head after a resume, so the per-arm
-        # val predictions must be restored too — metric rows alone are not enough.
-        vp_dir = checkpoint_dir / "val_preds"
-        if vp_dir.exists():
-            for vp_file in sorted(vp_dir.glob("*.npz")):
-                with np.load(vp_file) as z:
-                    val_preds[vp_file.stem] = (list(z["ids"]), z["pred"])
-        # Checkpoints written before predictions were persisted have no val_preds;
-        # they cannot produce CIs on resume — refit instead of crashing in the CI block.
-        if completed_arms and not (vp_dir.exists() and any(vp_dir.glob("*.npz"))):
-            print(f"[CHECKPOINT] {len(completed_arms)} completed arms have no saved "
-                  f"predictions; ignoring checkpoint and refitting")
-            completed_arms = set()
-            rows = []
-        print(f"[CHECKPOINT] Resuming from {len(completed_arms)} completed arms")
+        if checkpoint.get("scheme", 1) != CHECKPOINT_SCHEME:
+            # Scheme-1 checkpoints cannot tell which head an arm belongs to; refit.
+            # The expensive per-slide means cache is stored separately and stays valid.
+            print("[CHECKPOINT] checkpoint predates per-head keying; ignoring and refitting")
+        else:
+            completed_arms = {tuple(a) for a in checkpoint.get("completed_arms", [])}
+            if (checkpoint_dir / "partial_results.csv").exists():
+                partial_df = pd.read_csv(checkpoint_dir / "partial_results.csv")
+                rows = partial_df.to_dict("records")
+            # CIs are recomputed for EVERY arm of a head after a resume, so the per-arm
+            # val predictions must be restored too — metric rows alone are not enough.
+            vp_dir = checkpoint_dir / "val_preds"
+            if vp_dir.exists():
+                for vp_file in sorted(vp_dir.glob("*/*.npz")):
+                    with np.load(vp_file) as z:
+                        val_preds[(vp_file.parent.name, vp_file.stem)] = (list(z["ids"]), z["pred"])
+            # Completed arms without predictions cannot produce CIs on resume — refit.
+            missing = [a for a in completed_arms if a not in val_preds]
+            if missing:
+                print(f"[CHECKPOINT] {len(missing)} completed arms have no saved "
+                      f"predictions; ignoring checkpoint and refitting")
+                completed_arms = set()
+                rows = []
+            elif completed_arms:
+                print(f"[CHECKPOINT] Resuming from {len(completed_arms)} completed arms")
     
     for head in cfg.get("heads", ["ridge"]):
         # Prepare all arm arguments
         arm_args = []
         for label, (ids, X, counts) in arms.items():
-            if label in completed_arms:
-                continue  # Skip already completed arms
+            if (head, label) in completed_arms:
+                continue  # Skip already completed arms (keyed per head)
             arm_args.append((
                 label, (ids, X, counts), head, cfg["alpha"],
                 train_ids, val.slide_id.to_numpy(), tpos, vpos, labels, idx, folds, fam_train, FOLDS
@@ -278,36 +288,43 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict, checkpoint_dir: Option
             
             for row_data, (va_ids, val_pred) in results:
                 rows.append(row_data)
-                val_preds[row_data["arm"]] = (va_ids, val_pred)
-                
+                val_preds[(head, row_data["arm"])] = (va_ids, val_pred)
+
                 # Save checkpoint after each arm. Predictions are persisted BEFORE
                 # the arm is marked complete: a kill between the two writes must
                 # recompute the arm, never strand it "completed" without predictions.
                 if checkpoint_dir:
                     import json
                     checkpoint_dir.mkdir(parents=True, exist_ok=True)
-                    (checkpoint_dir / "val_preds").mkdir(parents=True, exist_ok=True)
-                    vp_path = checkpoint_dir / "val_preds" / f"{row_data['arm']}.npz"
+                    vp_dir = checkpoint_dir / "val_preds" / head
+                    vp_dir.mkdir(parents=True, exist_ok=True)
+                    vp_path = vp_dir / f"{row_data['arm']}.npz"
                     np.savez(f"{vp_path}.tmp", ids=np.asarray(va_ids), pred=np.asarray(val_pred))
                     os.replace(f"{vp_path}.tmp.npz", vp_path)
-                    completed_arms.add(row_data["arm"])
+                    completed_arms.add((head, row_data["arm"]))
                     (checkpoint_dir / "checkpoint.json").write_text(json.dumps({
-                        "completed_arms": list(completed_arms),
+                        "scheme": CHECKPOINT_SCHEME,
+                        "completed_arms": sorted(completed_arms),
                         "total_arms": len(arms) * len(cfg.get("heads", ["ridge"]))
                     }))
                     pd.DataFrame(rows).to_csv(checkpoint_dir / "partial_results.csv", index=False)
                     print(f"[CHECKPOINT] Saved arm {row_data['arm']} ({len(completed_arms)} completed)")
 
-        df_head = pd.DataFrame([r for r in rows if r["head"] == head])
+        # On resume, restored rows for an earlier head already carry CI columns (they
+        # were written after that head's CI merge); drop them so the merge below
+        # cannot produce delta_auroc_x/_y duplicates.
+        ci_cols = ("delta_auroc", "ci_lo", "ci_hi")
+        df_head = pd.DataFrame([{k: v for k, v in r.items() if k not in ci_cols}
+                                for r in rows if r["head"] == head])
         rows = [r for r in rows if r["head"] != head]
-        parent_ids, parent_pred = val_preds["parent"]
+        parent_ids, parent_pred = val_preds[(head, "parent")]
         p_pos = {s: i for i, s in enumerate(parent_ids)}
         rows_ci = []
         for label in df_head["arm"]:
             if label == "parent":
                 rows_ci.append({"arm": label, "delta_auroc": 0.0, "ci_lo": 0.0, "ci_hi": 0.0})
                 continue
-            va_ids, pred = val_preds[label]
+            va_ids, pred = val_preds[(head, label)]
             sub = np.array([p_pos[s] for s in va_ids])
             sub_labels = labels[[vpos[s] for s in va_ids]]
             mean, lo, hi = paired_delta_ci(pred, parent_pred[sub], sub_labels)

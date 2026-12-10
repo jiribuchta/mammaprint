@@ -1,8 +1,15 @@
-"""Submit the streaming K-ladder experiment (v3: label join + checkpointing + fail-loud).
+"""Submit the streaming K-ladder experiment (v4: per-head checkpoint keying).
 
 v2 streamed for ~22 min, then crashed in evaluate() (KeyError: 'mammaprint_index' —
 the roster carries no labels), but k8s reported "Complete" because kube_jobs joins
 steps with ';' (no set -e) and the trailing cat masked the failure.
+
+v3 completed all 25 ridge arms, then crashed entering the logistic head: the
+checkpoint keyed completed arms and val predictions by arm label only, so with two
+heads every arm already looked "done", the logistic CI block got an empty frame,
+and evaluate() died with KeyError: 'arm'. Fixed by per-head keying (checkpoint
+scheme 2); the v3 per-slide means cache is untouched and still reused — only the
+fast fitting pass reruns from scratch.
 
 v3:
   - labels are joined from slides.parquet BEFORE streaming (fails in seconds, not after 22 min)

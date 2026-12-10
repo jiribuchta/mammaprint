@@ -106,8 +106,13 @@ def run(roster_path: Path, tiles_dirs: list[Path], cfg: dict, out: Path, scores_
     else:
         roster["family"] = roster["family"].astype(str)
 
-    # train dirs use {slide_id}_embed.parquet, prepared val dirs use {slide_id}.parquet
-    files = sorted(p for d in tiles_dirs for pat in ("*_embed.parquet", "*.parquet") for p in d.glob(pat))
+    # train dirs use {slide_id}_embed.parquet, prepared val dirs use {slide_id}.parquet;
+    # dedupe by slide id since both patterns can match the same file
+    by_slide: dict[str, Path] = {}
+    for d in tiles_dirs:
+        for p in list(d.glob("*_embed.parquet")) + list(d.glob("*.parquet")):
+            by_slide.setdefault(p.stem.removesuffix("_embed"), p)
+    files = sorted(by_slide.values())
     if not files:
         raise SystemExit(f"No tile archives under {tiles_dirs}")
     if scores_table is None:

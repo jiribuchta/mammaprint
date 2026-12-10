@@ -13,7 +13,7 @@ submit_job(
     public=False,
     cpu=8,
     memory="24Gi",
-    storage=[storage.secure, storage.secure.PROJECTS],
+    storage=[storage.secure.DATA, storage.secure.PROJECTS],
     script=[
         "git clone --depth 1 -b feat/k-ladder-experiment https://github.com/jiribuchta/mammaprint.git workdir",
         "cd workdir",

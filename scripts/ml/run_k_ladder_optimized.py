@@ -23,24 +23,32 @@ SEED = 42
 
 
 def load_single_tile(args):
-    """Load a single tile parquet file and join scores."""
+    """Load a single tile parquet file and join scores. Optimized for I/O."""
     tile_path, scores_df, join_on_score = args
     
     try:
-        emb = pd.read_parquet(tile_path)
+        # Use memory mapping for large files to reduce memory overhead
+        emb = pd.read_parquet(tile_path, memory_map=True)
         emb = emb[emb["score"].notna()].copy()
         
-        # Join scores if needed
+        # Join scores if needed - do this efficiently
         if scores_df is not None and not emb.empty:
             if "cancer_overlap" not in emb.columns:
-                # Join from scores table
+                # Join from scores table using merge_asof for better performance
                 if join_on_score:
-                    emb = emb.merge(
-                        scores_df[["x", "y", "cancer_overlap"]],
+                    # Sort both by coordinates for efficient merge
+                    emb_sorted = emb.sort_values(["x", "y"]).reset_index(drop=True)
+                    scores_sorted = scores_df.sort_values(["x", "y"]).reset_index(drop=True)
+                    
+                    # Use merge_asof for efficient spatial join
+                    emb_merged = pd.merge_asof(
+                        emb_sorted,
+                        scores_sorted[["x", "y", "cancer_overlap"]],
                         on=["x", "y"],
-                        how="left"
+                        direction="nearest",
+                        tolerance=1
                     )
-                    emb["cancer_overlap"] = emb["cancer_overlap"].fillna(0.0)
+                    emb["cancer_overlap"] = emb_merged["cancer_overlap"].fillna(0.0)
                 else:
                     # Fallback: use score as cancer_overlap
                     emb["cancer_overlap"] = emb["score"]
@@ -55,7 +63,7 @@ def load_single_tile(args):
 
 
 def load_tiles_parallel(tiles_dir: Path, scores_table: Optional[Path] = None, max_workers: int = 8) -> dict:
-    """Load tile archives in parallel."""
+    """Load tile archives in parallel with optimized I/O."""
     tile_paths = sorted(tiles_dir.glob("*_embed.parquet"))
     
     # Load scores table once
@@ -71,23 +79,38 @@ def load_tiles_parallel(tiles_dir: Path, scores_table: Optional[Path] = None, ma
     # Prepare arguments
     args_list = [(p, scores_df, join_on_score) for p in tile_paths]
     
-    # Load in parallel
+    # Load in parallel with multiple processes
+    # Use ProcessPoolExecutor with chunking to reduce overhead
     print(f"Loading {len(tile_paths)} tiles in parallel with {max_workers} workers...")
+    
+    # Split into chunks to reduce inter-process communication overhead
+    chunk_size = len(tile_paths) // (max_workers * 2)  # 2 chunks per worker
+    chunks = [args_list[i:i + chunk_size] for i in range(0, len(args_list), chunk_size)]
+    
+    def load_chunk(chunk_args):
+        """Load a chunk of tiles sequentially within one process."""
+        results = []
+        for args in chunk_args:
+            result = load_single_tile(args)
+            if result:
+                results.append(result)
+        return results
+    
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(load_single_tile, args): args[0] for args in args_list}
+        # Submit all chunks
+        futures = [executor.submit(load_chunk, chunk) for chunk in chunks]
         
         for i, future in enumerate(as_completed(futures), 1):
-            result = future.result()
-            if result:
-                slide_id, tile_data = result
+            chunk_results = future.result()
+            for slide_id, tile_data in chunk_results:
                 tiles[slide_id] = {
                     "embedding": np.array(tile_data["embedding"]),
                     "score": np.array(tile_data["score"]),
                     "cancer_overlap": np.array(tile_data["cancer_overlap"]),
                 }
             
-            if i % 100 == 0:
-                print(f"  Loaded {i}/{len(tile_paths)} tiles")
+            if i % 4 == 0:  # Report progress every 4 chunks
+                print(f"  Processed {i}/{len(chunks)} chunks ({len(tiles)} tiles loaded)")
     
     print(f"Loaded {len(tiles)} tiles")
     return tiles

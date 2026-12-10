@@ -21,6 +21,9 @@ markers, so any crash surfaces as Failed.
 
 from kube_jobs import storage, submit_job
 
+# Requires the kube_jobs source at ~/Documents/rationAI/kube-jobs (its resolve_gpu
+# knows the cluster's mig-2g.24gb slice; the username is derived from the k8s API
+# and appended to the job name automatically).
 JOB_NAME = "ml-baselines-local"
 OUT_ROOT = "/mnt/projects/mammaprint/ml_baselines_20261211"
 EMB = "/mnt/projects/mammaprint/embeddings4"

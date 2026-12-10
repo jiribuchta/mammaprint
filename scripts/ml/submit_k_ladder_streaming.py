@@ -24,7 +24,7 @@ Streams tile archives slide-by-slide: peak RAM is the scores table + arm means
 
 from kube_jobs import storage, submit_job
 
-JOB_NAME = "k-ladder-stream-v3"
+JOB_NAME = "k-ladder-stream-v4"
 OUT = "/mnt/projects/mammaprint/k_ladder_results_streaming"
 
 submit_job(

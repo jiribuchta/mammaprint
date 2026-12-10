@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import multiprocessing as mp
 from functools import partial
@@ -237,6 +238,20 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict, checkpoint_dir: Option
         if (checkpoint_dir / "partial_results.csv").exists():
             partial_df = pd.read_csv(checkpoint_dir / "partial_results.csv")
             rows = partial_df.to_dict("records")
+        # CIs are recomputed for EVERY arm of a head after a resume, so the per-arm
+        # val predictions must be restored too — metric rows alone are not enough.
+        vp_dir = checkpoint_dir / "val_preds"
+        if vp_dir.exists():
+            for vp_file in sorted(vp_dir.glob("*.npz")):
+                with np.load(vp_file) as z:
+                    val_preds[vp_file.stem] = (list(z["ids"]), z["pred"])
+        # Checkpoints written before predictions were persisted have no val_preds;
+        # they cannot produce CIs on resume — refit instead of crashing in the CI block.
+        if completed_arms and not (vp_dir.exists() and any(vp_dir.glob("*.npz"))):
+            print(f"[CHECKPOINT] {len(completed_arms)} completed arms have no saved "
+                  f"predictions; ignoring checkpoint and refitting")
+            completed_arms = set()
+            rows = []
         print(f"[CHECKPOINT] Resuming from {len(completed_arms)} completed arms")
     
     for head in cfg.get("heads", ["ridge"]):
@@ -250,10 +265,8 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict, checkpoint_dir: Option
                 train_ids, val.slide_id.to_numpy(), tpos, vpos, labels, idx, folds, fam_train, FOLDS
             ))
         
-        if not arm_args:
-            continue
-        
-        # Process arms in batches to avoid OOM
+        # Process arms in batches to avoid OOM. Empty arm_args means a full resume:
+        # no fitting, but the CI block below must still run from restored predictions.
         batch_size = 4  # Process 4 arms at a time
         for i in range(0, len(arm_args), batch_size):
             batch = arm_args[i:i + batch_size]
@@ -267,10 +280,16 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict, checkpoint_dir: Option
                 rows.append(row_data)
                 val_preds[row_data["arm"]] = (va_ids, val_pred)
                 
-                # Save checkpoint after each arm
+                # Save checkpoint after each arm. Predictions are persisted BEFORE
+                # the arm is marked complete: a kill between the two writes must
+                # recompute the arm, never strand it "completed" without predictions.
                 if checkpoint_dir:
                     import json
                     checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                    (checkpoint_dir / "val_preds").mkdir(parents=True, exist_ok=True)
+                    vp_path = checkpoint_dir / "val_preds" / f"{row_data['arm']}.npz"
+                    np.savez(f"{vp_path}.tmp", ids=np.asarray(va_ids), pred=np.asarray(val_pred))
+                    os.replace(f"{vp_path}.tmp.npz", vp_path)
                     completed_arms.add(row_data["arm"])
                     (checkpoint_dir / "checkpoint.json").write_text(json.dumps({
                         "completed_arms": list(completed_arms),

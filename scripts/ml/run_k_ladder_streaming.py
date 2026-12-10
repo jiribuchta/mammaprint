@@ -13,7 +13,9 @@ from __future__ import annotations
 import argparse
 import json
 import multiprocessing as mp
+import os
 import re
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +29,7 @@ from scripts.ml.run_k_ladder import (
     FOLDS,
     RANDOM_REPS,
     SATURATION_DELTA,
+    SEED,
     arm_indices,
     build_means,
     evaluate,
@@ -47,6 +50,19 @@ def load_scores(scores_table: Path) -> dict:
     return {sid: g for sid, g in df.groupby("slide_id")}
 
 
+def load_slide_labels(scores_table: Path) -> dict[str, float]:
+    """slide_id -> mammaprint_index from slides.parquet (the roster carries no labels).
+
+    Verified 2026-12 against optimalization/data_mapping.csv: identical 2042 slides,
+    max |label diff| = 0, so this table is an authoritative label source on the cluster.
+    """
+    slides_path = scores_table.parent / "slides.parquet"
+    slides_df = pd.read_parquet(slides_path)
+    if "mammaprint_index" not in slides_df.columns:
+        raise SystemExit(f"{slides_path} has no mammaprint_index column — cannot label the roster")
+    return {Path(row.path).stem: float(row.mammaprint_index) for _, row in slides_df.iterrows()}
+
+
 def _arm_means(emb: np.ndarray, score: np.ndarray, k_values) -> dict:
     """Per-arm (mean_vector, n_tiles) for one slide. K arms skip slides with < K tiles,
     matching build_means() in run_k_ladder.py."""
@@ -63,8 +79,12 @@ def _arm_means(emb: np.ndarray, score: np.ndarray, k_values) -> dict:
     return out
 
 
-def process_slide(path: str, k_values) -> tuple:
-    """Load ONE slide's tiles from disk, join scores, return arm means. ~80 MB peak."""
+def process_slide(path: str, k_values, means_path: str | None = None) -> tuple:
+    """Load ONE slide's tiles from disk, join scores, return arm means. ~80 MB peak.
+
+    With means_path, the arm means are checkpointed to that .npz so a later crash
+    does not waste the streaming pass on resubmission.
+    """
     p = Path(path)
     slide_id = p.stem
     if slide_id.endswith("_embed"):
@@ -84,7 +104,35 @@ def process_slide(path: str, k_values) -> tuple:
         score = merged["cancer_overlap"].fillna(0.0).to_numpy(dtype=float)
     else:
         score = np.zeros(n)
-    return slide_id, n, _arm_means(emb, score, k_values)
+    means = _arm_means(emb, score, k_values)
+    if means_path:
+        tmp = means_path + ".tmp"
+        # np.savez appends ".npz" when the name lacks it -> write-then-rename keeps
+        # the checkpoint path atomic (a killed worker can never leave a half file).
+        np.savez(
+            tmp,
+            n=np.int64(n),
+            **{arm: vec for arm, (vec, _) in means.items()},
+            **{f"{arm}__count": np.int64(count) for arm, (_, count) in means.items()},
+        )
+        os.replace(f"{tmp}.npz", means_path)
+    return slide_id, n, means
+
+
+def _process_slide_args(args: tuple) -> tuple:
+    """imap_unordered passes one item per call; unwrap the (path, k_values, means) tuple."""
+    return process_slide(*args)
+
+
+def _load_means_npz(path: Path) -> tuple[str, int, dict]:
+    with np.load(path) as z:
+        n = int(z["n"])
+        means = {
+            key: (z[key], int(z[f"{key}__count"]))
+            for key in z.files
+            if key != "n" and not key.endswith("__count")
+        }
+    return path.stem, n, means
 
 
 def run(roster_path: Path, tiles_dirs: list[Path], cfg: dict, out: Path, scores_table: Path | None, workers: int = 8) -> int:
@@ -92,6 +140,8 @@ def run(roster_path: Path, tiles_dirs: list[Path], cfg: dict, out: Path, scores_
     out.mkdir(parents=True, exist_ok=True)
 
     roster = pd.read_csv(roster_path)
+    if scores_table is None:
+        raise SystemExit("Streaming mode requires --scores for the on-the-fly join")
     if "family" not in roster.columns:
         def canon(record) -> str:
             fam = re.sub(r"-\d+$", "", str(record))
@@ -106,6 +156,22 @@ def run(roster_path: Path, tiles_dirs: list[Path], cfg: dict, out: Path, scores_
     else:
         roster["family"] = roster["family"].astype(str)
 
+    # The roster carries no labels; evaluate() needs mammaprint_index. Join it from
+    # slides.parquet (same source data_mapping.csv was verified against) BEFORE the
+    # streaming pass so a coverage gap fails in seconds, not after ~22 min.
+    if "mammaprint_index" not in roster.columns:
+        labels = load_slide_labels(scores_table)
+        joined = roster["slide_id"].map(labels)
+        unlabeled = roster.loc[joined.isna(), "slide_id"].tolist()
+        if unlabeled:
+            raise SystemExit(
+                f"{len(unlabeled)} roster slides have no mammaprint_index in "
+                f"{scores_table.parent / 'slides.parquet'}: {unlabeled[:10]}"
+                f"{' ...' if len(unlabeled) > 10 else ''}"
+            )
+        roster["mammaprint_index"] = joined
+        print(f"[labels] joined mammaprint_index for {len(roster)} roster slides")
+
     # train dirs use {slide_id}_embed.parquet, prepared val dirs use {slide_id}.parquet;
     # dedupe by slide id since both patterns can match the same file
     by_slide: dict[str, Path] = {}
@@ -115,20 +181,58 @@ def run(roster_path: Path, tiles_dirs: list[Path], cfg: dict, out: Path, scores_
     files = sorted(by_slide.values())
     if not files:
         raise SystemExit(f"No tile archives under {tiles_dirs}")
-    if scores_table is None:
-        raise SystemExit("Streaming mode requires --scores for the on-the-fly join")
+
+    # Checkpoint layout: out/checkpoint/{run_manifest.json, means/*.npz} plus the
+    # arm-level checkpoint.json written by evaluate(). One fingerprint guards both:
+    # if the run config changes, stale means AND stale arm results are cleared.
+    run_key = json.dumps(
+        {
+            "k_values": sorted(cfg["k_values"]),
+            "random_reps": RANDOM_REPS,
+            "seed": SEED,
+            "heads": cfg.get("heads", ["ridge"]),
+            "alpha": cfg["alpha"],
+            "folds": cfg["folds"],
+        },
+        sort_keys=True,
+    )
+    ck_dir = out / "checkpoint"
+    manifest_path = ck_dir / "run_manifest.json"
+    if manifest_path.exists():
+        if json.loads(manifest_path.read_text()).get("run_key") != run_key:
+            print(f"[cache] run config changed; clearing {ck_dir}")
+            shutil.rmtree(ck_dir, ignore_errors=True)
+    if not manifest_path.exists():
+        ck_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps({"run_key": run_key}, indent=2))
+    means_dir = ck_dir / "means"
+    means_dir.mkdir(parents=True, exist_ok=True)
+
+    todo = []
+    for slide_id, p in sorted(by_slide.items()):
+        means_path = means_dir / f"{slide_id}.npz"
+        if not means_path.exists():
+            todo.append((str(p), cfg["k_values"], str(means_path)))
 
     print(f"[stream] loading scores table {scores_table} ...")
     _SCORES = load_scores(scores_table)
-    print(f"[stream] scores for {len(_SCORES)} slides; processing {len(files)} slides with {workers} workers")
+    print(f"[stream] scores for {len(_SCORES)} slides; {len(files) - len(todo)} cached, "
+          f"streaming {len(todo)} with {workers} workers")
 
     with mp.Pool(workers) as pool:
-        results = pool.starmap(process_slide, [(str(p), cfg["k_values"]) for p in files], chunksize=4)
+        for i, _ in enumerate(
+            pool.imap_unordered(_process_slide_args, todo, chunksize=4), start=1
+        ):
+            if i % 100 == 0 or i == len(todo):
+                print(f"[stream] {i}/{len(todo)} slides done", flush=True)
 
-    # Assemble arms from the per-slide means (small: ~400 MB at most)
+    # Assemble arms from the per-slide checkpoint files (covers fresh + resumed slides)
     arms: dict[str, list] = {}
     thin = {}
-    for slide_id, n, means in results:
+    slide_ids: list[str] = []
+    for means_file in sorted(means_dir.glob("*.npz")):
+        slide_id, n, means = _load_means_npz(means_file)
+        slide_ids.append(slide_id)
         if n < min(cfg["k_values"]):
             thin[slide_id] = n
         for label, (vec, count) in means.items():
@@ -141,12 +245,12 @@ def run(roster_path: Path, tiles_dirs: list[Path], cfg: dict, out: Path, scores_
         for label, (ids, xs, cs) in arms.items()
     }
 
-    no_score = [sid for sid, _, _ in results if sid not in _SCORES]
+    no_score = [sid for sid in slide_ids if sid not in _SCORES]
     if no_score:
         print(f"[WARN] {len(no_score)} slides have no cancer scores in the score table "
               f"(topK arms are arbitrary for them): {no_score[:5]} ...")
 
-    missing = set(roster.slide_id) - {r[0] for r in results}
+    missing = set(roster.slide_id) - set(slide_ids)
     if missing:
         raise SystemExit(f"{len(missing)} roster slides have no tile archive")
 
@@ -186,21 +290,30 @@ def self_test(tmp: Path) -> int:
             tiles_dir / f"{sid}_embed.parquet"
         )
         score_frames.append(pd.DataFrame({"slide_id": shash, "x": np.arange(n), "y": np.zeros(n), "cancer_overlap": score}))
-        slide_rows.append({"id": shash, "path": f"/data/{sid}.svs"})
+        # real slides.parquet shape: labels live HERE, not in the roster
+        slide_rows.append({"id": shash, "path": f"/data/{sid}.svs", "label": latent[i] + rng.normal(0, 0.5)})
         rows.append({
             "slide_id": sid,
             "split": "train" if i < 30 else "val",
             "record_num": f"R{i // 3}",
-            "mammaprint_index": latent[i] + rng.normal(0, 0.5),
+            "fold": i % FOLDS,
         })
     pd.DataFrame(rows).to_csv(tmp / "roster.csv", index=False)
     pd.concat(score_frames).to_parquet(scores_dir / "tiles.parquet")
-    pd.DataFrame(slide_rows).to_parquet(scores_dir / "slides.parquet")
+    slides_synth = pd.DataFrame(slide_rows).rename(columns={"label": "mammaprint_index"})
+    slides_synth.to_parquet(scores_dir / "slides.parquet")
 
     cfg = {"k_values": [50, 100], "alpha": ALPHA, "heads": ["ridge"], "folds": FOLDS}
     rc = run(tmp / "roster.csv", [tiles_dir], cfg, out, scores_dir / "tiles.parquet", workers=2)
     assert rc == 0
     assert (out / "results.csv").exists()
+
+    # The roster has no label column — run() must have joined it from slides.parquet
+    joined = load_slide_labels(scores_dir / "tiles.parquet")
+    expected = pd.DataFrame(slide_rows).set_index("path")["label"]
+    assert set(joined) == {f"S{i:03d}" for i in range(n_slides)}
+    for i in range(n_slides):
+        assert abs(joined[f"S{i:03d}"] - expected[f"/data/S{i:03d}.svs"]) < 1e-12
 
     # Cross-check arm means against run_k_ladder.build_means on the same tiles
     scores = load_scores(scores_dir / "tiles.parquet")

@@ -175,8 +175,8 @@ def _fit_fold(args):
 
 def _fit_arm(args):
     """Helper for parallel arm evaluation (runs in worker process)."""
-    label, (ids, X, counts), head, alpha, train_ids, val_ids, tpos, vpos, labels, idx, folds, fam_train, FOLDS = args
-    
+    label, (ids, X, counts), head, alpha, train_ids, val_ids, tpos, vpos, labels, idx, folds, fam_train, FOLDS, fpos = args
+
     pos = {s: i for i, s in enumerate(ids)}
     tr_ids = [s for s in ids if s in set(train_ids)]
     va_ids = [s for s in ids if s in vpos]
@@ -184,9 +184,11 @@ def _fit_arm(args):
     va_i = np.array([pos[s] for s in va_ids])
     Xt, Xv = X[tr_i], X[va_i]
     tr_tpos = np.array([tpos[s] for s in tr_ids])
-    tr_labels = labels[tr_tpos]
-    va_labels = labels[[vpos[s] for s in va_ids]]
-    va_idx = idx[[vpos[s] for s in va_ids]]
+    # labels/idx span the FULL roster, so slide->row lookups must go through fpos;
+    # tpos/vpos are subset positions and only address the fold/family arrays.
+    tr_labels = labels[[fpos[s] for s in tr_ids]]
+    va_labels = labels[[fpos[s] for s in va_ids]]
+    va_idx = idx[[fpos[s] for s in va_ids]]
     fold_a = folds[tr_tpos]
     fam_a = fam_train[tr_tpos]
     oof = np.full(len(tr_ids), np.nan)
@@ -227,6 +229,8 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict, checkpoint_dir: Option
     vpos = {s: i for i, s in enumerate(val.slide_id)}
     train_ids = train.slide_id.to_numpy()
     tpos = {s: i for i, s in enumerate(train_ids)}
+    # Full-roster row per slide: labels/idx are roster-ordered, unlike tpos/vpos.
+    fpos = {s: i for i, s in enumerate(roster.slide_id)}
     fam_train = train["family"].to_numpy()
     folds = family_folds(fam_train)
 
@@ -272,7 +276,7 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict, checkpoint_dir: Option
                 continue  # Skip already completed arms (keyed per head)
             arm_args.append((
                 label, (ids, X, counts), head, cfg["alpha"],
-                train_ids, val.slide_id.to_numpy(), tpos, vpos, labels, idx, folds, fam_train, FOLDS
+                train_ids, val.slide_id.to_numpy(), tpos, vpos, labels, idx, folds, fam_train, FOLDS, fpos
             ))
         
         # Process arms in batches to avoid OOM. Empty arm_args means a full resume:
@@ -326,7 +330,7 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict, checkpoint_dir: Option
                 continue
             va_ids, pred = val_preds[(head, label)]
             sub = np.array([p_pos[s] for s in va_ids])
-            sub_labels = labels[[vpos[s] for s in va_ids]]
+            sub_labels = labels[[fpos[s] for s in va_ids]]
             mean, lo, hi = paired_delta_ci(pred, parent_pred[sub], sub_labels)
             rows_ci.append({"arm": label, "delta_auroc": mean, "ci_lo": lo, "ci_hi": hi})
         rows += pd.DataFrame(rows_ci).merge(df_head, on="arm").to_dict("records")
@@ -450,10 +454,12 @@ def self_test(tmp: Path) -> int:
                 "score": score,
             }
         ).to_parquet(tiles_dir / f"S{i:03d}.parquet")
+        # Interleaved splits on purpose: subset positions then differ from
+        # full-roster positions, which is what caught the label-lookup bug.
         rows.append(
             {
                 "slide_id": f"S{i:03d}",
-                "split": "train" if i < 45 else "val",
+                "split": "val" if i % 4 == 0 else "train",
                 "record_num": f"R{i // 3}",
                 "mammaprint_index": latent[i] + rng.normal(0, 0.5),
             }
@@ -474,6 +480,8 @@ def self_test(tmp: Path) -> int:
     r = res[(res["head"] == "ridge") & (res["arm"] == "top50")].iloc[0]
     p = res[(res["head"] == "ridge") & (res["arm"] == "parent")].iloc[0]
     assert r["n_train"] + r["n_val"] == int(p["n_train"] + p["n_val"]) - 1
+    # Misaligned label lookups would put the parent at chance on this synthetic signal.
+    assert p["val_auc"] > 0.6, f"label alignment regressed: parent val_auc={p['val_auc']:.3f}"
     return rc
 
 

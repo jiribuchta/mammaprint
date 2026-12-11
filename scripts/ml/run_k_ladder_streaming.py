@@ -304,9 +304,11 @@ def self_test(tmp: Path) -> int:
         score_frames.append(pd.DataFrame({"slide_id": shash, "x": np.arange(n), "y": np.zeros(n), "cancer_overlap": score}))
         # real slides.parquet shape: labels live HERE, not in the roster
         slide_rows.append({"id": shash, "path": f"/data/{sid}.svs", "label": latent[i] + rng.normal(0, 0.5)})
+        # Interleaved splits on purpose: subset positions then differ from
+        # full-roster positions, which is what caught the label-lookup bug.
         rows.append({
             "slide_id": sid,
-            "split": "train" if i < 30 else "val",
+            "split": "val" if i % 3 == 0 else "train",
             "record_num": f"R{i // 3}",
             "fold": i % FOLDS,
         })
@@ -379,6 +381,8 @@ def self_test(tmp: Path) -> int:
     top50 = res[(res["head"] == "ridge") & (res["arm"] == "top50")].iloc[0]
     assert int(parent["n_train"]) + int(parent["n_val"]) == n_slides
     assert int(top50["n_train"]) + int(top50["n_val"]) == n_slides - 1  # S000 has 30 < 50 tiles
+    # Misaligned label lookups would put the parent at chance on this synthetic signal.
+    assert parent["val_auc"] > 0.6, f"label alignment regressed: parent val_auc={parent['val_auc']:.3f}"
     print("[self-test] streaming pipeline OK")
     return rc
 

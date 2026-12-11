@@ -35,8 +35,11 @@ SATURATION_DELTA = 0.005  # H1: first K whose AUROC gain over previous K is < th
 RANDOM_REPS = 5
 # Checkpoint format version. Scheme 1 keyed completed arms and val predictions by
 # arm label only; with >1 head those keys collide (head 2 skips every arm, its CI
-# block then sees an empty frame). Scheme 2 keys them per head.
-CHECKPOINT_SCHEME = 2
+# block then sees an empty frame). Scheme 2 keys them per head. Scheme 3 invalidates
+# every scheme-2 checkpoint: those predictions were fitted with the pre-fix label
+# lookup (subset positions indexing full-roster arrays), so they are wrong
+# regardless of format. The per-slide means cache is separate and stays valid.
+CHECKPOINT_SCHEME = 3
 
 
 # ---------------------------------------------------------------- folds (E86 conventions)
@@ -243,9 +246,10 @@ def evaluate(arms: dict, roster: pd.DataFrame, cfg: dict, checkpoint_dir: Option
         import json
         checkpoint = json.loads((checkpoint_dir / "checkpoint.json").read_text())
         if checkpoint.get("scheme", 1) != CHECKPOINT_SCHEME:
-            # Scheme-1 checkpoints cannot tell which head an arm belongs to; refit.
-            # The expensive per-slide means cache is stored separately and stays valid.
-            print("[CHECKPOINT] checkpoint predates per-head keying; ignoring and refitting")
+            # Outdated scheme: cached predictions may predate a label-alignment or
+            # keying fix and are not trustworthy. Refit; the expensive per-slide
+            # means cache is stored separately and stays valid.
+            print("[CHECKPOINT] checkpoint scheme outdated; ignoring and refitting")
         else:
             completed_arms = {tuple(a) for a in checkpoint.get("completed_arms", [])}
             if (checkpoint_dir / "partial_results.csv").exists():

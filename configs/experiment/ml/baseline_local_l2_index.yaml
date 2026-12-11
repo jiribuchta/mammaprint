@@ -1,0 +1,52 @@
+# @package _global_
+# Regression twin of baseline_local_l2_mean: identical backbone (identity encoder
+# -> mean pooling -> linear head), but the target switches from luminal A/B (BCE)
+# to the continuous MammaPrint index (MSE). Isolates the TARGET lever against the
+# completed classification baseline (test AUROC 0.811), same as the colleague's
+# sweep includes regression twins.
+defaults:
+  - /ml: module
+  - /ml/encoder@ml.encoder: identity
+  - /ml/aggregator@ml.aggregator: mean
+  - /ml/head@ml.head: linear
+  - /ml/output_activation@ml.output_activation: identity
+  - /ml/loss@ml.loss: mse
+  - /ml/optimizer@ml.optimizer: adam
+  - /ml/lr_scheduler@ml.lr_scheduler: reduce_lr_on_plateau
+  - /ml/metrics:
+      - mae
+      - mse
+      - thresholded_f1
+      - thresholded_precision
+      - thresholded_recall
+      - thresholded_specificity
+  - /trainer: default
+  - /data: _template
+  - /data/embedded: local/mou_2_224
+  - _self_
+
+label_mode: index
+feature_dim: 2560  # Virchow2 embedding size
+
+datamodule:
+  num_workers: 8
+
+# Keep the best checkpoint on shared storage (the job pod is ephemeral).
+trainer:
+  default_root_dir: /mnt/projects/mammaprint/ml_baselines_20261211/l2_index
+
+metadata:
+  experiment_name: MammaPrint
+  run_name: Baseline — index regression mean-pool (local level-2 mou_2_224)
+  description: |
+    Mean-pool + linear head over frozen local level-2 (mou_2_224) Virchow2 tile
+    embeddings, REGRESSION of the continuous MammaPrint index (MSE). Target-lever
+    probe against baseline_local_l2_mean (same backbone, BCE).
+  hyperparams:
+    encoder: ${ml.encoder._target_}
+    aggregator: ${ml.aggregator._target_}
+    head: ${ml.head._target_}
+    loss: ${ml.loss._target_}
+    lr: ${ml.optimizer.lr}
+    batch_size: ${datamodule.batch_size}
+    max_epochs: ${trainer.max_epochs}

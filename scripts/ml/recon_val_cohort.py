@@ -77,8 +77,8 @@ def main() -> None:
         a = pd.read_parquet(his_local / f"{stem}.parquet")
         b = pd.read_parquet(local3 / f"{stem}.parquet")
         same_tiles = len(a) == len(b)
-        va = a["embedding"].to_numpy(dtype="float64") if "embedding" in a else a.iloc[:, -1].to_numpy(dtype="float64")
-        vb = b["embedding"].to_numpy(dtype="float64") if "embedding" in b else b.iloc[:, -1].to_numpy(dtype="float64")
+        va = np.asarray(a["embedding"].tolist(), dtype="float64")
+        vb = np.asarray(b["embedding"].tolist(), dtype="float64")
         cos = float(
             np.dot(va.mean(axis=0), vb.mean(axis=0))
             / (np.linalg.norm(va.mean(axis=0)) * np.linalg.norm(vb.mean(axis=0)))

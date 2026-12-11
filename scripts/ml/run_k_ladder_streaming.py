@@ -230,11 +230,19 @@ def run(roster_path: Path, tiles_dirs: list[Path], cfg: dict, out: Path, scores_
     arms: dict[str, list] = {}
     thin = {}
     slide_ids: list[str] = []
+    empty_slides: list[str] = []
     for means_file in sorted(means_dir.glob("*.npz")):
         slide_id, n, means = _load_means_npz(means_file)
         slide_ids.append(slide_id)
         if n < min(cfg["k_values"]):
             thin[slide_id] = n
+        if n == 0:
+            # Source parquet has 0 rows: its parent mean is shape (0,) while every real
+            # slide is (dim,), and np.stack below crashes on the mismatch. The slide has
+            # no tiles, so drop it from every arm; slide_ids still records that its
+            # archive was seen, keeping the roster coverage check below valid.
+            empty_slides.append(slide_id)
+            continue
         for label, (vec, count) in means.items():
             a = arms.setdefault(label, ([], [], []))
             a[0].append(slide_id)
@@ -253,6 +261,10 @@ def run(roster_path: Path, tiles_dirs: list[Path], cfg: dict, out: Path, scores_
     missing = set(roster.slide_id) - set(slide_ids)
     if missing:
         raise SystemExit(f"{len(missing)} roster slides have no tile archive")
+
+    if empty_slides:
+        print(f"[WARN] {len(empty_slides)} slides have 0 tiles in the source archive and "
+              f"are excluded from all arms: {empty_slides}")
 
     print(f"[precondition] slides below min K: {len(thin)} {dict(list(thin.items())[:5])}")
 
@@ -298,6 +310,25 @@ def self_test(tmp: Path) -> int:
             "record_num": f"R{i // 3}",
             "fold": i % FOLDS,
         })
+    # A 0-tile slide: the production caches (l2_cancer_mask_embed) contained 2 such
+    # slides whose (0,) parent vectors crashed np.stack in the arm assembly. It must
+    # stream + checkpoint like any slide, then be excluded from every arm. It has no
+    # score rows, so the reference dict below (built from the score table) skips it.
+    import pyarrow as pa
+
+    pq.write_table(
+        pa.table(
+            {
+                "x": pa.array([], type=pa.int64()),
+                "y": pa.array([], type=pa.int64()),
+                "embedding": pa.array([], type=pa.list_(pa.float32())),
+            }
+        ),
+        tiles_dir / "S040_embed.parquet",
+    )
+    rows.append({"slide_id": "S040", "split": "train", "record_num": "R99", "fold": 0})
+    slide_rows.append({"id": "hash40", "path": "/data/S040.svs", "label": 0.3})
+
     pd.DataFrame(rows).to_csv(tmp / "roster.csv", index=False)
     pd.concat(score_frames).to_parquet(scores_dir / "tiles.parquet")
     slides_synth = pd.DataFrame(slide_rows).rename(columns={"label": "mammaprint_index"})
@@ -311,7 +342,7 @@ def self_test(tmp: Path) -> int:
     # The roster has no label column — run() must have joined it from slides.parquet
     joined = load_slide_labels(scores_dir / "tiles.parquet")
     expected = pd.DataFrame(slide_rows).set_index("path")["label"]
-    assert set(joined) == {f"S{i:03d}" for i in range(n_slides)}
+    assert set(joined) == {f"S{i:03d}" for i in range(n_slides)} | {"S040"}
     for i in range(n_slides):
         assert abs(joined[f"S{i:03d}"] - expected[f"/data/S{i:03d}.svs"]) < 1e-12
 

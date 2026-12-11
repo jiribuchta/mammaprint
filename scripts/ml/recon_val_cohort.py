@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 
 import mlflow
+import numpy as np
 import pandas as pd
 from mlflow.artifacts import download_artifacts
 from mlflow.tracking import MlflowClient
@@ -68,10 +69,26 @@ def main() -> None:
         for emb_name, emb in emb_stems.items():
             print(f"  overlap with local {emb_name}: {len(stems & emb)}")
 
+    print("\n=== embedding identity: local mou_3_224 vs colleague tissue_l3 val ===")
+    his_local = Path(download_artifacts(artifact_uri=VAL_ARTIFACTS["tissue_l3"]))
+    local3 = Path(LOCAL_EMB["mou_3_224"])
+    shared = sorted(his_stems["tissue_l3"] & emb_stems["mou_3_224"])[:3]
+    for stem in shared:
+        a = pd.read_parquet(his_local / f"{stem}.parquet")
+        b = pd.read_parquet(local3 / f"{stem}.parquet")
+        same_tiles = len(a) == len(b)
+        va = a["embedding"].to_numpy(dtype="float64") if "embedding" in a else a.iloc[:, -1].to_numpy(dtype="float64")
+        vb = b["embedding"].to_numpy(dtype="float64") if "embedding" in b else b.iloc[:, -1].to_numpy(dtype="float64")
+        cos = float(
+            np.dot(va.mean(axis=0), vb.mean(axis=0))
+            / (np.linalg.norm(va.mean(axis=0)) * np.linalg.norm(vb.mean(axis=0)))
+        ) if same_tiles else float("nan")
+        print(f"  {stem}: his_tiles={len(a)} local_tiles={len(b)} same={same_tiles} mean_cosine={cos:.6f}")
+
     print("\n=== our overnight runs: valid metric histories ===")
     for name, run_id in OUR_RUNS.items():
         run = client.get_run(run_id)
-        metric_names = [m.key for m in client.list_metrics(run_id)]
+        metric_names = list(run.data.metrics.keys())
         auroc_keys = [k for k in metric_names if "auroc" in k.lower()]
         print(f"\n--- {name} ({run_id}) auroc metrics: {auroc_keys}")
         for key in auroc_keys:

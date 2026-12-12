@@ -22,7 +22,7 @@ H1_CACHE = "/mnt/projects/mammaprint/mask_ablation_h1/means"
 V2_CACHE = "/mnt/projects/mammaprint/mask_cv/means"
 
 submit_job(
-    job_name="mask-cv-v2",
+    job_name="mask-cv-v3",
     public=False,
     cpu=8,
     memory="32Gi",
@@ -38,4 +38,4 @@ submit_job(
         f"cat {WORKDIR}/results/summary.json",
     ],
 )
-print(f"Submitted mask-cv-v2 -> {WORKDIR}/results")
+print(f"Submitted mask-cv-v3 -> {WORKDIR}/results")

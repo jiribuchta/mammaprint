@@ -203,7 +203,7 @@ def main() -> None:
                 y_tr = labels_all.loc[tr].to_numpy()
                 for arm in ("cancer", "tissue"):
                     X_tr = np.stack([per_arm[stack][arm][s] for s in tr])
-                    X_te = np.stack([per_arm[stack][arm][s] for s in paired[te_idx]])
+                    X_te = np.stack([per_arm[stack][arm][paired[i]] for i in te_idx])
                     oof[arm][te_idx] = fit_predict(X_tr, y_tr, X_te, head, ALPHA)
             a_c, a_t = auc(oof["cancer"], y), auc(oof["tissue"], y)
             delta = a_c - a_t

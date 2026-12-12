@@ -99,9 +99,14 @@ VIRCHOW2_CACHES = {
 
 def _mean_of_one(path: str) -> tuple[str, np.ndarray]:
     """Worker: per-slide mean of one parquet, numpy-native (no .tolist() boxing)."""
+    # Two l2_cancer_mask_embed parquets (P2023_02444-2, P2024_00169) are 0-row with
+    # embedding typed as a scalar double, not list<float>; skip them on the cheap
+    # footer metadata before reading the column, or the ListArray guard would raise.
+    if pq.ParquetFile(path).metadata.num_rows == 0:
+        return Path(path).stem, np.empty(0)
     col = pq.read_table(path, columns=["embedding"]).column("embedding").combine_chunks()
     if not isinstance(col, pa.ListArray):
-        raise ValueError(f"{path}: embedding column is not a ListArray")
+        raise ValueError(f"{path}: embedding column is not a ListArray (got {type(col).__name__})")
     n = len(col)
     if n == 0:
         return Path(path).stem, np.empty(0)

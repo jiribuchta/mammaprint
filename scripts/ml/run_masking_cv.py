@@ -138,7 +138,8 @@ def main() -> None:
         paired = sorted(set(per_arm[stack]["cancer"]) & set(per_arm[stack]["tissue"])
                         & set(mapping.stem))
         n = len(paired)
-        by_split = split_of.loc[paired].value_counts().to_dict()
+        by_split = {k: int(v) for k, v in
+                    split_of.loc[paired].value_counts().to_dict().items()}
         print(f"[{stack}] paired slides={n} by split={by_split}")
         fold_of = np.empty(n, dtype=int)
         for k, chunk in enumerate(np.array_split(rng.permutation(n), FOLDS)):
@@ -165,6 +166,7 @@ def main() -> None:
                 ii = idx[b]
                 boots[b] = auc(oof["cancer"][ii], y[ii]) - auc(oof["tissue"][ii], y[ii])
             lo, hi = np.percentile(boots, [2.5, 97.5])
+            lo, hi = float(lo), float(hi)
             p = float(2 * min((boots <= 0).mean(), (boots >= 0).mean()))
 
             fold_deltas = [float(auc(oof["cancer"][fold_of == k], y[fold_of == k])
@@ -194,12 +196,13 @@ def main() -> None:
     order = np.argsort(p_raw)
     adj = np.asarray(p_raw)[order] * (len(p_raw) - np.arange(len(p_raw)))
     adj = np.maximum.accumulate(adj)
+    holm = {}
     for rank, i in enumerate(order):
-        rows[i]["p_holm"] = round(float(min(adj[rank], 1.0)), 4)
-    summary["holm_adjusted_p"] = {f"{s}/{h}": round(float(min(adj[r], 1.0)), 4)
-                                  for r, (s, h) in enumerate(sorted(
-                                      ((c, p_raw[i]) for i, c in enumerate(cells)),
-                                      key=lambda t: t[1]))}
+        s, h = cells[i]
+        val = round(float(min(adj[rank], 1.0)), 4)
+        rows[i]["p_holm"] = val
+        holm[f"{s}/{h}"] = val
+    summary["holm_adjusted_p"] = holm
 
     # Headline: shipped pipeline (E503 config: H1 + mean-of-raw + ridge), cancer arm
     with np.load(out / "oof_preds_h1_ridge.npz") as z:

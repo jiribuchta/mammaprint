@@ -13,7 +13,12 @@ Stacks:
             feature definition). Reuses the means cache left by
             run_mask_ablation_h1 (--means-cache) when present.
   virchow2  cluster caches embeddings/l2_cancer_mask_embed (the two zero-row
-            slides are skipped with a WARN) and l2_tissue_embed.
+            slides are skipped with a WARN) and l2_tissue_embed. These are
+            ~484 GB of NFS parquets; they are read in a process pool with a
+            numpy-native per-slide mean and cached to npz, so the read is
+            I/O-bound (minutes) instead of the old sequential `.tolist()` path
+            (hours). The means are identical, so every reported number is
+            unchanged -- only the I/O changed.
 
 Statistic: delta AUROC (cancer - tissue) of pooled out-of-fold predictions,
 paired bootstrap over slides (2000 reps, seed 0, percentile CI). Per-fold
@@ -30,19 +35,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 from mlflow.artifacts import download_artifacts
 
 from scripts.ml.run_k_ladder import auc, fit_predict
 
 DATA_MAPPING = "/mnt/projects/mammaprint/data_mapping.csv"
-VIRCHOW2_DIRS = {
-    "cancer": "/mnt/projects/mammaprint/embeddings/l2_cancer_mask_embed",
-    "tissue": "/mnt/projects/mammaprint/embeddings/l2_tissue_embed",
-}
 H1_RUNS = {
     "cancer": ("859fac2062e84837b3c2cbe66d4c165a", "l1_cancer_mask_5_h_optimus_1_embed"),
     "tissue": ("76d6501d3f954efabae3778075273ea5", "l1_tissue_only_h_optimus_1_embed"),
@@ -86,29 +91,66 @@ def h1_arm_means(arm: str, cache: Path) -> dict[str, np.ndarray]:
     return means
 
 
-def virchow2_arm_means(arm: str) -> dict[str, np.ndarray]:
-    """Per-slide means from the local cache; zero-row slides skipped (known defect)."""
-    means: dict[str, np.ndarray] = {}
-    root = Path(VIRCHOW2_CACHES[arm])
-    for f in sorted(root.glob("*.parquet")):
-        emb = np.asarray(pd.read_parquet(f)["embedding"].tolist(), dtype=np.float64)
-        if not len(emb):
-            print(f"[skip] virchow2/{arm}/{f.stem}: 0 rows (known cache defect)")
-            continue
-        means[f.stem] = emb.mean(0)
-    print(f"[done] virchow2/{arm}: {len(means)} slides")
-    return means
-
-
 VIRCHOW2_CACHES = {
     "cancer": "/mnt/projects/mammaprint/embeddings/l2_cancer_mask_embed",
     "tissue": "/mnt/projects/mammaprint/embeddings/l2_tissue_embed",
 }
 
 
+def _mean_of_one(path: str) -> tuple[str, np.ndarray]:
+    """Worker: per-slide mean of one parquet, numpy-native (no .tolist() boxing)."""
+    col = pq.read_table(path, columns=["embedding"]).column("embedding").combine_chunks()
+    if not isinstance(col, pa.ListArray):
+        raise ValueError(f"{path}: embedding column is not a ListArray")
+    n = len(col)
+    if n == 0:
+        return Path(path).stem, np.empty(0)
+    flat = col.values.to_numpy(zero_copy_only=False)  # 1-D float32, all rows flattened
+    if flat.size % n:
+        raise ValueError(f"{path}: variable-width embedding rows ({flat.size} floats / {n} rows)")
+    return Path(path).stem, flat.reshape(n, -1).mean(0, dtype=np.float64)
+
+
+def virchow2_arm_means(arm: str, cache: Path, workers: int = 8) -> dict[str, np.ndarray]:
+    """Per-slide means from the local cache; zero-row slides skipped (known defect).
+
+    Reads in a process pool (NFS scales with parallel streams) and caches the
+    result to npz so reruns are instant. Means are computed identically to the
+    old sequential `.tolist()` path -- only the I/O changed.
+    """
+    cache_path = cache / f"virchow2_{arm}_means.npz"
+    if cache_path.exists():
+        with np.load(cache_path) as z:
+            print(f"[cache] virchow2/{arm}: {len(z.files)} slides from {cache_path}")
+            return {k: z[k] for k in z.files}
+
+    root = Path(VIRCHOW2_CACHES[arm])
+    files = sorted(root.glob("*.parquet"))
+    if not files:
+        raise SystemExit(f"virchow2/{arm}: no parquets under {root}")
+    t0 = time.time()
+    means: dict[str, np.ndarray] = {}
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        for i, (stem, mean) in enumerate(pool.map(_mean_of_one, [str(f) for f in files],
+                                                  chunksize=8), 1):
+            if mean.size == 0:
+                print(f"[skip] virchow2/{arm}/{stem}: 0 rows (known cache defect)")
+                continue
+            means[stem] = mean
+            if i % 200 == 0 or i == len(files):
+                print(f"[virchow2/{arm}] {i}/{len(files)} files "
+                      f"({time.time() - t0:.0f}s)", flush=True)
+    cache.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(cache_path, **means)
+    print(f"[done] virchow2/{arm}: {len(means)} slides in {time.time() - t0:.0f}s "
+          f"(cached to {cache_path})")
+    return means
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--means-cache", default="/mnt/projects/mammaprint/mask_ablation_h1/means")
+    ap.add_argument("--v2-means-cache", default="/mnt/projects/mammaprint/mask_cv/means")
     ap.add_argument("--out", default="/mnt/projects/mammaprint/mask_cv/results")
     args = ap.parse_args()
 
@@ -122,9 +164,10 @@ def main() -> None:
     labels_all = mapping.set_index("stem")["label"]
 
     cache = Path(args.means_cache)
+    v2_cache = Path(args.v2_means_cache)
     per_arm = {
         "h1": {arm: h1_arm_means(arm, cache) for arm in ("cancer", "tissue")},
-        "virchow2": {arm: virchow2_arm_means(arm) for arm in ("cancer", "tissue")},
+        "virchow2": {arm: virchow2_arm_means(arm, v2_cache) for arm in ("cancer", "tissue")},
     }
 
     rng = np.random.default_rng(SEED)

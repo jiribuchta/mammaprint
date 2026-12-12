@@ -22,7 +22,7 @@ from kube_jobs import storage, submit_job
 WORKDIR = "/mnt/projects/mammaprint/k_ladder_cv"
 
 submit_job(
-    job_name="k-ladder-cv-v1",
+    job_name="k-ladder-cv-v2",
     public=False,
     cpu=8,
     memory="16Gi",
@@ -39,4 +39,4 @@ submit_job(
         f"cat {WORKDIR}/results/summary.json",
     ],
 )
-print(f"Submitted k-ladder-cv-v1 -> {WORKDIR}/results")
+print(f"Submitted k-ladder-cv-v2 -> {WORKDIR}/results")

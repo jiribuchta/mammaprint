@@ -248,13 +248,13 @@ def run_pipeline(out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
 
     # --- cohort + folds, loaded from lever E (never re-drawn) ---
+    # Only the virchow2 npz: the K-ladder reuses Virchow2 v5 means, and lever E
+    # intersects each stack's paired slide set independently, so its h1 and
+    # virchow2 cohorts/folds legitimately differ (they are NOT comparable).
     with np.load(f"{MASK_CV_RESULTS}/oof_preds_virchow2_ridge.npz") as z:
         stems = [str(s) for s in z["stems"]]
         fold, y = z["fold"], z["y"]
         gate_ref = float(auc(z["cancer"], y))  # lever E's virchow2/ridge cancer cell
-    with np.load(f"{MASK_CV_RESULTS}/oof_preds_h1_ridge.npz") as z2:
-        if [str(s) for s in z2["stems"]] != stems or not np.array_equal(z2["fold"], fold):
-            raise SystemExit("lever-E h1 and virchow2 OOF npz disagree on cohort/folds")
 
     mapping = pd.read_csv(MAPPING)
     label_by_stem = {Path(p).stem: int(v >= 0)  # run_masking_cv convention
@@ -350,9 +350,8 @@ def self_test(root: Path) -> int:
         fold[part] = k
     mask_dir = root / "mask_cv"
     mask_dir.mkdir()
-    for name in ("oof_preds_virchow2_ridge.npz", "oof_preds_h1_ridge.npz"):
-        np.savez(mask_dir / name, stems=np.array(stems), fold=fold, y=y,
-                 cancer=rng.normal(size=len(stems)), tissue=rng.normal(size=len(stems)))
+    np.savez(mask_dir / "oof_preds_virchow2_ridge.npz", stems=np.array(stems), fold=fold, y=y,
+             cancer=rng.normal(size=len(stems)), tissue=rng.normal(size=len(stems)))
     MASK_CV_RESULTS = str(mask_dir)
     MAPPING = str(root / "data_mapping.csv")
 
